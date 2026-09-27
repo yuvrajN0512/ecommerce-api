@@ -1,0 +1,41 @@
+import json
+
+from django.contrib.auth import authenticate, login, logout
+from django.http import JsonResponse
+from django.views.decorators.csrf import csrf_protect, ensure_csrf_cookie
+from django.views.decorators.http import require_http_methods
+
+from .permissions import permissions_for_user
+
+
+@ensure_csrf_cookie
+@require_http_methods(["GET"])
+def session(request):
+    if not request.user.is_authenticated or not request.user.is_staff:
+        return JsonResponse({"authenticated": False}, status=401)
+    return JsonResponse({"authenticated": True, "username": request.user.get_username(),
+                         "is_owner": request.user.is_superuser,
+                         "permissions": sorted(permissions_for_user(request.user))})
+
+
+@csrf_protect
+@require_http_methods(["POST"])
+def sign_in(request):
+    try:
+        data = json.loads(request.body)
+    except (ValueError, TypeError):
+        return JsonResponse({"detail": "Invalid request."}, status=400)
+    user = authenticate(request, username=data.get("username", ""), password=data.get("password", ""))
+    if user is None or not user.is_staff or not user.is_active:
+        return JsonResponse({"detail": "Invalid staff credentials."}, status=401)
+    login(request, user)
+    return JsonResponse({"authenticated": True, "username": user.get_username(),
+                         "is_owner": user.is_superuser,
+                         "permissions": sorted(permissions_for_user(user))})
+
+
+@csrf_protect
+@require_http_methods(["POST"])
+def sign_out(request):
+    logout(request)
+    return JsonResponse({"authenticated": False})

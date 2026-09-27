@@ -1,0 +1,784 @@
+import uuid
+import hashlib
+import hmac
+import json
+from unittest.mock import patch
+from io import BytesIO
+from tempfile import TemporaryDirectory
+from datetime import timedelta
+from urllib.parse import parse_qs
+
+from PIL import Image
+
+from django.contrib.auth import get_user_model
+from django.core.management import call_command
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.test import TestCase
+from django.test import override_settings
+from django.utils import timezone
+from rest_framework.test import APIClient
+
+from .services import change_order_status, status_route
+from .permissions import ALL_PERMISSIONS, ROLES
+from .models import Category, Collection, Coupon, NotificationEvent, Order, Product, ReturnRequest, StaffProfile, StockMovement, StoreSettings, Variant
+from .integrations import book_icarry_shipment
+
+
+class StoreAPITests(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+        self.product = Product.objects.create(slug="linen-shirt", name="Linen Shirt", category="Shirts", brand="Yuvii", status="active")
+        self.variant = Variant.objects.create(product=self.product, sku="YV-LIN-M", option_one="M", option_two="Ivory", price_paise=149900, stock_on_hand=3)
+        StoreSettings.objects.create(checkout_enabled=True, cod_enabled=True, tax_policy_confirmed=True, standard_shipping_fee_paise=9900)
+        self.payload = {"items": [{"productId": "linen-shirt", "option": "M", "quantity": 2}], "pincode": "600001", "name": "Asha", "phone": "9876543210", "address": "12 Main Street", "city": "Chennai", "state": "Tamil Nadu", "payment_method": "cod", "whatsapp_opt_in": True}
+
+    def test_catalogue_and_quote(self):
+        response = self.client.get("/api/v1/products/")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["results"][0]["id"], "linen-shirt")
+        response = self.client.post("/api/v1/checkout/quote/", {"items": self.payload["items"], "pincode": "600001"}, format="json")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["total_paise"], 309700)
+        self.assertTrue(response.data["cod_available"])
+        nationwide = self.client.post("/api/v1/checkout/quote/", {"items": self.payload["items"], "pincode": "110001"}, format="json")
+        self.assertEqual(nationwide.status_code, 200)
+        self.assertEqual(nationwide.data["shipping_paise"], 9900)
+        response = self.client.post("/api/v1/checkout/quote/", {"items": self.payload["items"], "pincode": "60001"}, format="json")
+        self.assertEqual(response.status_code, 400)
+
+    def test_published_category_creates_store_page(self):
+        category = Category.objects.create(name="Summer Edit", slug="summer-edit", headline="Made for bright days", image_url="https://example.com/summer.jpg", is_active=True)
+        self.product.category_ref = category
+        self.product.save(update_fields=["category_ref", "updated_at"])
+        page = self.client.get("/api/v1/categories/summer-edit/")
+        self.assertEqual(page.status_code, 200)
+        self.assertEqual(page.data["headline"], "Made for bright days")
+        self.assertEqual(page.data["products"], ["linen-shirt"])
+
+    def test_staff_collection_keeps_product_order_and_publication_state(self):
+        second = Product.objects.create(slug="cotton-tee", name="Cotton Tee", category="T-shirts", brand="Yuvii", status="active")
+        Variant.objects.create(product=second, sku="YV-TEE-M", option_one="M", option_two="Navy", price_paise=99900, stock_on_hand=2)
+        staff = get_user_model().objects.create_user("catalogue_staff", password="secret", is_staff=True)
+        self.client.force_authenticate(staff)
+        payload = {"title": "Weekend edit", "slug": "weekend-edit", "description": "Easy styles", "products": [second.id, self.product.id], "product_order": [second.id, self.product.id], "seo_title": "Weekend clothing", "seo_description": "Shop the Yuvii weekend edit.", "is_active": True, "sort_order": 2}
+        created = self.client.post("/api/v1/staff/collections/", payload, format="json")
+        self.assertEqual(created.status_code, 201, created.data)
+        item = Collection.objects.get(slug="weekend-edit")
+        self.assertEqual(item.product_order, [second.id, self.product.id])
+        invalid = self.client.patch(f"/api/v1/staff/collections/{item.id}/", {"products": [second.id, self.product.id], "product_order": [second.id]}, format="json")
+        self.assertEqual(invalid.status_code, 400)
+        self.client.force_authenticate(user=None)
+        public = self.client.get("/api/v1/collections/")
+        self.assertEqual(public.status_code, 200)
+        self.assertEqual(public.data["results"][0]["products"], ["cotton-tee", "linen-shirt"])
+
+    def test_guest_order_is_idempotent_and_reduces_stock(self):
+        key = str(uuid.uuid4())
+        first = self.client.post("/api/v1/orders/", self.payload, format="json", HTTP_IDEMPOTENCY_KEY=key)
+        self.assertEqual(first.status_code, 201, first.data)
+        second = self.client.post("/api/v1/orders/", self.payload, format="json", HTTP_IDEMPOTENCY_KEY=key)
+        self.assertEqual(second.status_code, 200)
+        self.assertEqual(Order.objects.count(), 1)
+        self.variant.refresh_from_db()
+        self.assertEqual(self.variant.stock_on_hand, 1)
+        self.assertEqual(StockMovement.objects.count(), 1)
+        self.assertEqual(list(NotificationEvent.objects.values_list("event_type", flat=True)), ["order_placed"])
+        changed = {**self.payload, "name": "Other"}
+        self.assertEqual(self.client.post("/api/v1/orders/", changed, format="json", HTTP_IDEMPOTENCY_KEY=key).status_code, 409)
+
+    def test_cod_order_does_not_require_delivery_zone(self):
+        payload = {**self.payload, "pincode": "110001", "city": "Delhi", "state": "Delhi"}
+        response = self.client.post("/api/v1/orders/", payload, format="json", HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()))
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(Order.objects.get().pincode, "110001")
+
+    def test_staff_customer_list_masks_mobile_and_detail_shows_history(self):
+        response = self.client.post("/api/v1/orders/", self.payload, format="json", HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()))
+        self.assertEqual(response.status_code, 201, response.data)
+        order = Order.objects.get()
+        order.payment_status = Order.PaymentStatus.PAID
+        order.save(update_fields=["payment_status", "updated_at"])
+        self.assertEqual(self.client.get("/api/v1/staff/customers/").status_code, 403)
+        staff = get_user_model().objects.create_user("customer_support", password="secret", is_staff=True)
+        self.client.force_authenticate(staff)
+        listing = self.client.get("/api/v1/staff/customers/?search=Asha")
+        self.assertEqual(listing.status_code, 200)
+        self.assertEqual(listing.data[0]["masked_mobile"], "******3210")
+        self.assertEqual(listing.data[0]["collected_paise"], order.total_paise)
+        detail = self.client.get(f"/api/v1/staff/customers/{order.mobile}/")
+        self.assertEqual(detail.status_code, 200)
+        self.assertEqual(detail.data["mobile"], order.mobile)
+        self.assertEqual(detail.data["orders"][0]["number"], order.number)
+        self.assertEqual(detail.data["addresses"][0]["pincode"], "600001")
+
+    def test_order_without_whatsapp_consent_creates_no_message(self):
+        payload = {**self.payload, "whatsapp_opt_in": False}
+        response = self.client.post("/api/v1/orders/", payload, format="json", HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()))
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertFalse(Order.objects.get().whatsapp_opt_in)
+        self.assertEqual(NotificationEvent.objects.count(), 0)
+
+    def test_stock_and_payment_gates(self):
+        oversized = {**self.payload, "items": [{"productId": "linen-shirt", "option": "M", "quantity": 4}]}
+        self.assertEqual(self.client.post("/api/v1/orders/", oversized, format="json", HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4())).status_code, 409)
+        online = {**self.payload, "payment_method": "online"}
+        self.assertEqual(self.client.post("/api/v1/orders/", online, format="json", HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4())).status_code, 503)
+
+    @patch("store.views.fetch_razorpay_payment")
+    @patch("store.services.create_razorpay_order", return_value="order_test123")
+    def test_online_payment_requires_valid_signature_and_capture(self, create, fetch):
+        online = {**self.payload, "payment_method": "online"}
+        with patch.dict("os.environ", {"RAZORPAY_KEY_ID": "rzp_test_local", "RAZORPAY_KEY_SECRET": "test-secret"}):
+            started = self.client.post("/api/v1/orders/", online, format="json", HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()))
+            self.assertEqual(started.status_code, 201, started.data)
+            self.assertEqual(started.data["payment_status"], "pending")
+            self.assertEqual(started.data["razorpay_order_id"], "order_test123")
+            order = Order.objects.get()
+            staff = get_user_model().objects.create_user("payment_staff", password="secret", is_staff=True)
+            self.client.force_authenticate(staff)
+            self.assertEqual(self.client.post(f"/api/v1/staff/orders/{order.id}/transition/", {"status": "confirmed"}, format="json").status_code, 409)
+            self.assertEqual(self.client.post(f"/api/v1/staff/orders/{order.id}/transition/", {"status": "cancelled"}, format="json").status_code, 409)
+            self.client.force_authenticate(user=None)
+            payload = {"razorpay_order_id": "order_test123", "razorpay_payment_id": "pay_test123", "razorpay_signature": "wrong"}
+            self.assertEqual(self.client.post("/api/v1/payments/razorpay/verify/", payload, format="json").status_code, 400)
+            payload["razorpay_signature"] = hmac.new(b"test-secret", b"order_test123|pay_test123", hashlib.sha256).hexdigest()
+            fetch.return_value = {"id": "pay_test123", "order_id": "order_test123", "status": "captured", "currency": "INR", "amount": order.total_paise}
+            verified = self.client.post("/api/v1/payments/razorpay/verify/", payload, format="json")
+            self.assertEqual(verified.status_code, 200, verified.data)
+            order.refresh_from_db()
+            self.assertEqual(order.payment_status, "paid")
+            self.assertEqual(NotificationEvent.objects.filter(order=order, event_type="payment_received").count(), 1)
+            self.assertEqual(self.client.post("/api/v1/payments/razorpay/verify/", payload, format="json").status_code, 200)
+
+    @patch("store.views.book_icarry_shipment")
+    def test_icarry_booking_and_signed_status_callback(self, book):
+        order_response = self.client.post("/api/v1/orders/", self.payload, format="json", HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()))
+        order = Order.objects.get(public_id=order_response.data["order_id"])
+        staff = get_user_model().objects.create_user("shipping", password="secret", is_staff=True)
+        self.client.force_authenticate(staff)
+        self.client.post(f"/api/v1/staff/orders/{order.id}/transition/", {"status": "confirmed"}, format="json")
+        book.return_value = {"shipment_id": 789, "awb": "AWB123", "tracking_url": "https://www.icarry.in/track"}
+        with patch.dict("os.environ", {"ICARRY_PICKUP_ADDRESS_ID": "10", "ICARRY_CALLBACK_TOKEN": "callback-secret"}):
+            booked = self.client.post(f"/api/v1/staff/orders/{order.id}/book_icarry/", {"state_code": "TN", "weight_grams": 500, "length_cm": 20, "width_cm": 15, "height_cm": 5}, format="json")
+            self.assertEqual(booked.status_code, 200, booked.data)
+            self.assertEqual(book.call_count, 1)
+            self.client.force_authenticate(user=None)
+            callback = {"client_name": "icarry", "callback_type": "sync_status", "shipment_id": "789", "client_order_id": order.number, "status": 3, "token": "wrong"}
+            self.assertEqual(self.client.post("/api/v1/shipping/icarry/callback/", callback, format="json").status_code, 403)
+            callback["token"] = "callback-secret"
+            self.assertEqual(self.client.post("/api/v1/shipping/icarry/callback/", callback, format="json").status_code, 200)
+            order.refresh_from_db()
+            self.assertEqual(order.status, "shipped")
+            callback["status"] = 21
+            self.assertEqual(self.client.post("/api/v1/shipping/icarry/callback/", callback, format="json").status_code, 200)
+            order.refresh_from_db()
+            self.assertEqual(order.status, "delivered")
+
+    def test_guest_return_request_and_cod_refund_record(self):
+        order_response = self.client.post("/api/v1/orders/", self.payload, format="json", HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()))
+        order = Order.objects.get(public_id=order_response.data["order_id"])
+        order.status = Order.Status.DELIVERED
+        order.save()
+        lookup = self.client.post("/api/v1/orders/lookup/", {"order_number": order.number.lower(), "mobile": order.mobile}, format="json")
+        self.assertEqual(lookup.status_code, 200, lookup.data)
+        self.assertEqual(lookup.data["number"], order.number)
+        self.assertEqual(lookup.data["items"][0]["name"], "Linen Shirt")
+        self.assertNotIn("street_address", lookup.data)
+        self.assertIsNone(lookup.data["return_status"])
+        self.assertEqual(self.client.post("/api/v1/orders/lookup/", {"order_number": order.number, "mobile": "9876543211"}, format="json").status_code, 400)
+        form = {"order_number": order.number, "mobile": order.mobile, "reason": "Wrong size"}
+        created = self.client.post("/api/v1/returns/request/", form, format="json")
+        self.assertEqual(created.status_code, 201, created.data)
+        lookup = self.client.post("/api/v1/orders/lookup/", form, format="json")
+        self.assertEqual(lookup.data["return_status"], "requested")
+        self.assertEqual(self.client.post("/api/v1/returns/request/", form, format="json").status_code, 200)
+        item = ReturnRequest.objects.get()
+        staff = get_user_model().objects.create_user("returns", password="secret", is_staff=True)
+        self.client.force_authenticate(staff)
+        summary = self.client.get("/api/v1/staff/return-summary/")
+        self.assertEqual(summary.status_code, 200)
+        self.assertEqual(summary.data["breakdown"]["requested"]["count"], 1)
+        self.assertEqual(self.client.get("/api/v1/staff/returns/?status=requested&search=Wrong").data["count"], 1)
+        for target in ["approved", "received"]:
+            self.assertEqual(self.client.post(f"/api/v1/staff/returns/{item.id}/transition/", {"status": target}, format="json").status_code, 200)
+        refunded = self.client.post(f"/api/v1/staff/returns/{item.id}/refund/", {"manual_reference": "BANK-123"}, format="json")
+        self.assertEqual(refunded.status_code, 200, refunded.data)
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "refunded")
+
+    @patch("store.views.refund_razorpay_payment")
+    @patch("store.views.fetch_razorpay_payment")
+    @patch("store.services.create_razorpay_order", return_value="order_mock_refund")
+    def test_mock_online_webhook_to_return_and_refund(self, create, fetch, refund):
+        with patch.dict("os.environ", {"RAZORPAY_KEY_ID": "rzp_test_local", "RAZORPAY_KEY_SECRET": "test-secret", "RAZORPAY_WEBHOOK_SECRET": "webhook-secret"}):
+            online = {**self.payload, "payment_method": "online"}
+            started = self.client.post("/api/v1/orders/", online, format="json", HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()))
+            self.assertEqual(started.status_code, 201, started.data)
+            order = Order.objects.get()
+            self.assertEqual(order.payment_status, "pending")
+            self.variant.refresh_from_db()
+            self.assertEqual(self.variant.stock_on_hand, 1)
+
+            def webhook(event):
+                body = json.dumps(event, separators=(",", ":")).encode()
+                signature = hmac.new(b"webhook-secret", body, hashlib.sha256).hexdigest()
+                return self.client.post("/api/v1/payments/razorpay/webhook/", body, content_type="application/json", HTTP_X_RAZORPAY_SIGNATURE=signature)
+
+            payment = {"id": "pay_mock_refund", "order_id": "order_mock_refund", "status": "captured", "currency": "INR", "amount": order.total_paise}
+            event = {"event": "payment.captured", "payload": {"payment": {"entity": payment}}}
+            self.assertEqual(self.client.post("/api/v1/payments/razorpay/webhook/", json.dumps(event), content_type="application/json", HTTP_X_RAZORPAY_SIGNATURE="bad").status_code, 403)
+            self.assertEqual(webhook(event).status_code, 200)
+            self.assertEqual(webhook(event).status_code, 200)
+            order.refresh_from_db()
+            self.assertEqual(order.payment_status, "paid")
+            self.assertEqual(order.razorpay_payment_id, "pay_mock_refund")
+
+            order.status = Order.Status.DELIVERED
+            order.save(update_fields=["status"])
+            created = self.client.post("/api/v1/returns/request/", {"order_number": order.number, "mobile": order.mobile, "reason": "Wrong size"}, format="json")
+            self.assertEqual(created.status_code, 201, created.data)
+            item = ReturnRequest.objects.get()
+            staff = get_user_model().objects.create_user("refund_staff", password="secret", is_staff=True)
+            self.client.force_authenticate(staff)
+            for target in ("approved", "received"):
+                self.assertEqual(self.client.post(f"/api/v1/staff/returns/{item.id}/transition/", {"status": target}, format="json").status_code, 200)
+            refund.return_value = {"id": "rfnd_mock_1", "amount": order.total_paise, "status": "pending"}
+            requested = self.client.post(f"/api/v1/staff/returns/{item.id}/refund/", format="json")
+            self.assertEqual(requested.status_code, 200, requested.data)
+            refund.assert_called_once_with("pay_mock_refund", order.total_paise, f"return-{item.id}")
+            self.client.force_authenticate(user=None)
+            completed = {"event": "refund.processed", "payload": {"refund": {"entity": {"id": "rfnd_mock_1", "amount": order.total_paise, "status": "processed"}}}}
+            self.assertEqual(webhook(completed).status_code, 200)
+            order.refresh_from_db()
+            item.refresh_from_db()
+            self.assertEqual(order.payment_status, "refunded")
+            self.assertEqual(item.status, "refunded")
+
+    @patch("store.integrations._request")
+    @patch("store.integrations.icarry_login", return_value="mock-token")
+    def test_mock_icarry_booking_payload(self, login, request):
+        placed = self.client.post("/api/v1/orders/", self.payload, format="json", HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()))
+        self.assertEqual(placed.status_code, 201)
+        order = Order.objects.get()
+        request.return_value = {"shipment_id": 789, "awb": "AWB123", "tracking_url": "https://www.icarry.in/track"}
+        result = book_icarry_shipment(order, pickup_address_id=10, state_code="TN", weight_grams=500, length_cm=20, width_cm=15, height_cm=5)
+        self.assertEqual(result["shipment_id"], 789)
+        url, body, headers = request.call_args.args
+        self.assertIn("api_add_shipment_surface&api_token=mock-token", url)
+        fields = parse_qs(body.decode())
+        self.assertEqual(fields["pickup_address_id"], ["10"])
+        self.assertEqual(fields["parcel[type]"], ["COD"])
+        self.assertEqual(fields["parcel[value]"], ["3097.00"])
+        self.assertEqual(fields["consignee[pincode]"], ["600001"])
+        self.assertEqual(fields["parcel[weight][weight]"], ["500"])
+
+    @patch("store.views.refund_razorpay_payment")
+    @patch("store.views.fetch_razorpay_order_payments", return_value=[])
+    @patch("store.views.fetch_razorpay_order")
+    @patch("store.services.create_razorpay_order", return_value="order_mock_close")
+    def test_pending_payment_review_release_and_late_refund(self, create, fetch_order, fetch_payments, refund):
+        with patch.dict("os.environ", {"RAZORPAY_KEY_ID": "rzp_test_local", "RAZORPAY_KEY_SECRET": "test-secret", "RAZORPAY_WEBHOOK_SECRET": "webhook-secret"}):
+            started = self.client.post("/api/v1/orders/", {**self.payload, "payment_method": "online"}, format="json", HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()))
+            self.assertEqual(started.status_code, 201)
+            order = Order.objects.get()
+            order.payment_expires_at = timezone.now() - timedelta(days=8)
+            order.save(update_fields=["payment_expires_at"])
+            fetch_order.return_value = {"id": "order_mock_close", "amount": order.total_paise, "currency": "INR", "status": "created", "attempts": 0, "amount_paid": 0}
+            staff = get_user_model().objects.create_user("payment_review", password="secret", is_staff=True)
+            self.client.force_authenticate(staff)
+            reviewed = self.client.post(f"/api/v1/staff/orders/{order.id}/review_payment/")
+            self.assertEqual(reviewed.status_code, 200, reviewed.data)
+            self.assertTrue(reviewed.data["can_close"])
+            fetch_order.return_value["attempts"] = 1
+            self.assertEqual(self.client.post(f"/api/v1/staff/orders/{order.id}/close_unpaid/").status_code, 400)
+            fetch_order.return_value["attempts"] = 0
+            closed = self.client.post(f"/api/v1/staff/orders/{order.id}/close_unpaid/")
+            self.assertEqual(closed.status_code, 200, closed.data)
+            self.assertEqual(self.client.post(f"/api/v1/staff/orders/{order.id}/close_unpaid/").status_code, 409)
+            self.variant.refresh_from_db()
+            self.assertEqual(self.variant.stock_on_hand, 3)
+            self.client.force_authenticate(user=None)
+            payment = {"id": "pay_late", "order_id": "order_mock_close", "status": "captured", "currency": "INR", "amount": order.total_paise}
+            body = json.dumps({"event": "payment.captured", "payload": {"payment": {"entity": payment}}}).encode()
+            signature = hmac.new(b"webhook-secret", body, hashlib.sha256).hexdigest()
+            refund.return_value = {"id": "rfnd_late", "amount": order.total_paise, "status": "pending"}
+            self.assertEqual(self.client.post("/api/v1/payments/razorpay/webhook/", body, content_type="application/json", HTTP_X_RAZORPAY_SIGNATURE=signature).status_code, 200)
+            self.assertEqual(self.client.post("/api/v1/payments/razorpay/webhook/", body, content_type="application/json", HTTP_X_RAZORPAY_SIGNATURE=signature).status_code, 200)
+            refund.assert_called_once()
+            order.refresh_from_db()
+            self.assertEqual(order.late_refund_id, "rfnd_late")
+            self.assertEqual(order.status, "cancelled")
+
+    @patch("store.whatsapp.urlopen")
+    def test_mock_whatsapp_template_send_and_signed_status(self, urlopen):
+        placed = self.client.post("/api/v1/orders/", self.payload, format="json", HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()))
+        self.assertEqual(placed.status_code, 201)
+        event = NotificationEvent.objects.get(event_type="order_placed")
+        with patch.dict("os.environ", {"WHATSAPP_GRAPH_VERSION": "v23.0", "WHATSAPP_PHONE_NUMBER_ID": "123456", "WHATSAPP_ACCESS_TOKEN": "mock-access", "WHATSAPP_TEMPLATE_ORDER_PLACED": "yuvii_order_placed", "WHATSAPP_APP_SECRET": "mock-app-secret", "WHATSAPP_VERIFY_TOKEN": "mock-verify"}):
+            self.assertEqual(self.client.get("/api/v1/notifications/whatsapp/webhook/?hub.mode=subscribe&hub.verify_token=wrong&hub.challenge=abc").status_code, 403)
+            challenge = self.client.get("/api/v1/notifications/whatsapp/webhook/?hub.mode=subscribe&hub.verify_token=mock-verify&hub.challenge=abc")
+            self.assertEqual(challenge.content, b"abc")
+            call_command("send_whatsapp")
+            event.refresh_from_db()
+            self.assertEqual(event.status, "pending")
+            urlopen.return_value.__enter__.return_value = BytesIO(b'{"messages":[{"id":"wamid.mock1"}]}')
+            call_command("send_whatsapp", send=True)
+            event.refresh_from_db()
+            self.assertEqual(event.status, "submitted")
+            request = urlopen.call_args.args[0]
+            payload = json.loads(request.data)
+            self.assertEqual(payload["to"], "919876543210")
+            self.assertEqual(payload["template"]["name"], "yuvii_order_placed")
+            self.assertEqual(payload["template"]["components"][0]["parameters"][0]["text"], event.order.number)
+            update = {"object": "whatsapp_business_account", "entry": [{"changes": [{"value": {"statuses": [{"id": "wamid.mock1", "status": "delivered"}]}}]}]}
+            body = json.dumps(update).encode()
+            self.assertEqual(self.client.post("/api/v1/notifications/whatsapp/webhook/", body, content_type="application/json", HTTP_X_HUB_SIGNATURE_256="sha256=bad").status_code, 403)
+            signature = "sha256=" + hmac.new(b"mock-app-secret", body, hashlib.sha256).hexdigest()
+            self.assertEqual(self.client.post("/api/v1/notifications/whatsapp/webhook/", body, content_type="application/json", HTTP_X_HUB_SIGNATURE_256=signature).status_code, 200)
+            event.refresh_from_db()
+            self.assertEqual(event.status, "delivered")
+
+            stop = {"object": "whatsapp_business_account", "entry": [{"changes": [{"value": {"messages": [{"from": "919876543210", "text": {"body": "STOP"}}]}}]}]}
+            body = json.dumps(stop).encode()
+            signature = "sha256=" + hmac.new(b"mock-app-secret", body, hashlib.sha256).hexdigest()
+            self.assertEqual(self.client.post("/api/v1/notifications/whatsapp/webhook/", body, content_type="application/json", HTTP_X_HUB_SIGNATURE_256=signature).status_code, 200)
+            event.order.refresh_from_db()
+            self.assertFalse(event.order.whatsapp_opt_in)
+
+    # The worker refuses to drain the queue until the Meta account is configured, so
+    # reaching the provider at all is now a precondition for this failure path.
+    @patch("store.management.commands.send_whatsapp.whatsapp_configured", return_value=True)
+    @patch("store.management.commands.send_whatsapp.send_template", side_effect=RuntimeError("network timeout"))
+    def test_uncertain_whatsapp_submission_requires_review(self, send, _configured):
+        self.client.post("/api/v1/orders/", self.payload, format="json", HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()))
+        call_command("send_whatsapp", send=True)
+        event = NotificationEvent.objects.get()
+        self.assertEqual(event.status, "review")
+        call_command("send_whatsapp", send=True)
+        self.assertEqual(send.call_count, 1)
+
+    def test_staff_only_and_cancel_restock(self):
+        self.assertEqual(self.client.get("/api/v1/staff/dashboard/").status_code, 403)
+        order_response = self.client.post("/api/v1/orders/", self.payload, format="json", HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()))
+        order = Order.objects.get(public_id=order_response.data["order_id"])
+        user = get_user_model().objects.create_user("owner", password="secret", is_staff=True)
+        self.client.force_authenticate(user)
+        response = self.client.post(f"/api/v1/staff/orders/{order.id}/transition/", {"status": "cancelled"}, format="json")
+        self.assertEqual(response.status_code, 200, response.data)
+        self.variant.refresh_from_db()
+        self.assertEqual(self.variant.stock_on_hand, 3)
+        self.assertEqual(self.client.post(f"/api/v1/staff/orders/{order.id}/transition/", {"status": "cancelled"}, format="json").status_code, 409)
+
+    def test_staff_session_login(self):
+        get_user_model().objects.create_user("owner", password="secret", is_staff=True)
+        self.assertEqual(self.client.get("/api/v1/staff/session/").status_code, 401)
+        response = self.client.post("/api/v1/staff/login/", {"username": "owner", "password": "secret"}, format="json")
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(self.client.get("/api/v1/staff/session/").json()["authenticated"])
+        self.assertEqual(self.client.post("/api/v1/staff/logout/").status_code, 200)
+
+    def test_staff_can_upload_gallery_photo(self):
+        staff = get_user_model().objects.create_user("gallery", password="secret", is_staff=True)
+        self.client.force_authenticate(staff)
+        image = BytesIO()
+        Image.new("RGB", (4, 4), "white").save(image, format="PNG")
+        with TemporaryDirectory() as directory, override_settings(MEDIA_ROOT=directory):
+            file = SimpleUploadedFile("photo.png", image.getvalue(), content_type="image/png")
+            response = self.client.post(f"/api/v1/staff/products/{self.product.id}/upload-gallery/", {"images": [file]}, format="multipart")
+            self.assertEqual(response.status_code, 200, response.data)
+            self.assertEqual(len(response.data["gallery_urls"]), 1)
+
+    def test_inventory_filters_and_adjustment_reasons(self):
+        staff = get_user_model().objects.create_user("stock", password="secret", is_staff=True)
+        self.client.force_authenticate(staff)
+        self.assertEqual(self.client.get('/api/v1/staff/variants/?stock=low').data['count'], 1)
+        self.assertEqual(self.client.get('/api/v1/staff/inventory-summary/').data['units_on_hand'], 3)
+        self.assertEqual(self.client.get('/api/v1/staff/variants/?stock=out').data['count'], 0)
+        self.assertEqual(self.client.get('/api/v1/staff/variants/?search=YV-LIN').data['count'], 1)
+        self.assertEqual(self.client.get('/api/v1/staff/variants/?stock=wrong').status_code, 400)
+        invalid = self.client.post(f'/api/v1/staff/variants/{self.variant.id}/adjust/', {'delta': -1, 'reason': 'received', 'note': 'Test'}, format='json')
+        self.assertEqual(invalid.status_code, 400)
+        valid = self.client.post(f'/api/v1/staff/variants/{self.variant.id}/adjust/', {'delta': 2, 'reason': 'received', 'note': 'Test receipt'}, format='json')
+        self.assertEqual(valid.status_code, 200)
+        self.variant.refresh_from_db()
+        self.assertEqual(self.variant.stock_on_hand, 5)
+        self.assertEqual(self.client.get('/api/v1/staff/inventory-summary/').data['units_on_hand'], 5)
+
+    def test_coupon_and_free_shipping(self):
+        Coupon.objects.create(code="YUVII10", kind="percent", value=10, minimum_order_paise=100000, usage_limit=1)
+        payload = {**self.payload, "coupon_code": "YUVII10"}
+        quoted = self.client.post("/api/v1/checkout/quote/", payload, format="json")
+        self.assertEqual(quoted.status_code, 200, quoted.data)
+        self.assertEqual(quoted.data["discount_paise"], 29980)
+        placed = self.client.post("/api/v1/orders/", payload, format="json", HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()))
+        self.assertEqual(placed.status_code, 201, placed.data)
+        self.assertEqual(Coupon.objects.get(code="YUVII10").times_used, 1)
+        one_item = {**payload, "items": [{"productId": "linen-shirt", "option": "M", "quantity": 1}]}
+        self.assertEqual(self.client.post("/api/v1/checkout/quote/", one_item, format="json").status_code, 400)
+        settings = StoreSettings.current()
+        settings.free_shipping_threshold_paise = 100000
+        settings.save()
+        standard = self.client.post("/api/v1/checkout/quote/", {"items": [{"productId": "linen-shirt", "option": "M", "quantity": 1}], "pincode": "600001"}, format="json")
+        self.assertEqual(standard.data["shipping_paise"], 0)
+
+    def _bulk_setup(self, orders=3):
+        """A staff session and `orders` freshly placed COD orders."""
+        staff = get_user_model().objects.create_user("bulk_staff", password="secret", is_staff=True)
+        self.client.force_authenticate(staff)
+        self.variant.stock_on_hand = orders * 2
+        self.variant.save(update_fields=["stock_on_hand"])
+        placed = []
+        for _ in range(orders):
+            response = self.client.post("/api/v1/orders/", self.payload, format="json", HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()))
+            self.assertEqual(response.status_code, 201, response.data)
+            placed.append(Order.objects.get(number=response.data["number"]))
+        return placed
+
+    def _advance(self, order, *steps, tracking=None):
+        for step in steps:
+            change_order_status(order.id, step, tracking_number=tracking)
+        order.refresh_from_db()
+        return order
+
+    def test_bulk_transition_walks_stages_and_reports_skips(self):
+        first, second, done = self._bulk_setup()
+        self._advance(done, "confirmed", "processing", "packed")
+        self._advance(done, "shipped", tracking="AWB1")
+        self._advance(done, "delivered")
+
+        response = self.client.post(
+            "/api/v1/staff/orders/bulk-transition/",
+            {"ids": [first.id, second.id, done.id], "status": "processing"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual({row["number"] for row in response.data["updated"]}, {first.number, second.number})
+        self.assertEqual([row["number"] for row in response.data["skipped"]], [done.number])
+        # placed -> confirmed -> processing, walked in a single action
+        first.refresh_from_db()
+        self.assertEqual(first.status, Order.Status.PROCESSING)
+
+        # "Fulfilled" means packed, which needs no tracking number.
+        packed = self.client.post("/api/v1/staff/orders/bulk-transition/", {"ids": [first.id], "status": "packed"}, format="json")
+        self.assertEqual(packed.data["updated"][0]["status"], "packed")
+
+        # On hold, then resumed.
+        held = self.client.post("/api/v1/staff/orders/bulk-transition/", {"ids": [second.id], "status": "on_hold"}, format="json")
+        self.assertEqual(held.data["updated"][0]["status"], "on_hold")
+        second.refresh_from_db()
+        self.assertEqual(second.status, Order.Status.ON_HOLD)
+        resumed = self.client.post("/api/v1/staff/orders/bulk-transition/", {"ids": [second.id], "status": "packed"}, format="json")
+        self.assertEqual(resumed.data["updated"][0]["status"], "packed")
+
+        # A held order cannot skip straight to shipped without being packed first.
+        self.assertEqual(status_route(Order.Status.ON_HOLD, Order.Status.SHIPPED), [Order.Status.PACKED, Order.Status.SHIPPED])
+
+        self.assertEqual(self.client.post("/api/v1/staff/orders/bulk-transition/", {"ids": [], "status": "packed"}, format="json").status_code, 400)
+        self.assertEqual(self.client.post("/api/v1/staff/orders/bulk-transition/", {"ids": [first.id], "status": "nonsense"}, format="json").status_code, 400)
+
+    def test_manual_payment_is_staff_only_and_needs_a_reference(self):
+        order, = self._bulk_setup(orders=1)
+        url = f"/api/v1/staff/orders/{order.id}/record-manual-payment/"
+
+        # A customer cannot choose manual at checkout.
+        rejected = self.client.post("/api/v1/orders/", {**self.payload, "payment_method": "manual"},
+                                    format="json", HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()))
+        self.assertEqual(rejected.status_code, 400)
+
+        # Staff must supply a reference.
+        self.assertEqual(self.client.post(url, {"reference": "  "}, format="json").status_code, 400)
+
+        recorded = self.client.post(url, {"reference": "NEFT/2026/0912"}, format="json")
+        self.assertEqual(recorded.status_code, 200, recorded.data)
+        order.refresh_from_db()
+        self.assertEqual(order.payment_method, Order.PaymentMethod.MANUAL)
+        self.assertEqual(order.payment_status, Order.PaymentStatus.PAID)
+        self.assertEqual(order.manual_payment_reference, "NEFT/2026/0912")
+        self.assertIsNotNone(order.paid_at)
+
+        # The same money cannot be recorded twice.
+        self.assertEqual(self.client.post(url, {"reference": "NEFT/2026/0912"}, format="json").status_code, 400)
+
+        # Once paid it fulfils like any other order.
+        moved = self.client.post("/api/v1/staff/orders/bulk-transition/", {"ids": [order.id], "status": "packed"}, format="json")
+        self.assertEqual(moved.data["updated"][0]["status"], "packed")
+
+    def test_manual_order_cannot_ship_before_payment_is_recorded(self):
+        order, = self._bulk_setup(orders=1)
+        # An order still awaiting an online payment is blocked from fulfilment.
+        Order.objects.filter(pk=order.pk).update(payment_method=Order.PaymentMethod.MANUAL,
+                                                 payment_status=Order.PaymentStatus.PENDING)
+        blocked = self.client.post("/api/v1/staff/orders/bulk-transition/", {"ids": [order.id], "status": "packed"}, format="json")
+        self.assertEqual(blocked.data["updated"], [])
+        self.assertIn("Payment must be captured", blocked.data["skipped"][0]["reason"])
+        # Bulk capture will not invent a reference for it.
+        batch = self.client.post("/api/v1/staff/orders/bulk-capture/", {"ids": [order.id]}, format="json")
+        self.assertEqual(batch.data["captured"], [])
+        self.assertIn("reference", batch.data["skipped"][0]["reason"])
+        # An unpaid manual order can still be cancelled without gateway reconciliation.
+        cancelled = self.client.post(f"/api/v1/staff/orders/{order.id}/transition/", {"status": "cancelled"}, format="json")
+        self.assertEqual(cancelled.status_code, 200, cancelled.data)
+
+    def test_bulk_capture_only_collects_delivered_cod(self):
+        waiting, delivered = self._bulk_setup(orders=2)
+        self._advance(delivered, "confirmed", "processing", "packed")
+        self._advance(delivered, "shipped", tracking="AWB2")
+        self._advance(delivered, "delivered")
+
+        response = self.client.post("/api/v1/staff/orders/bulk-capture/", {"ids": [waiting.id, delivered.id]}, format="json")
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual([row["number"] for row in response.data["captured"]], [delivered.number])
+        self.assertEqual([row["number"] for row in response.data["skipped"]], [waiting.number])
+        delivered.refresh_from_db()
+        self.assertEqual(delivered.payment_status, Order.PaymentStatus.PAID)
+        self.assertIsNotNone(delivered.paid_at)
+        # A second pass reports it rather than counting the money twice.
+        again = self.client.post("/api/v1/staff/orders/bulk-capture/", {"ids": [delivered.id]}, format="json")
+        self.assertEqual(again.data["captured"], [])
+        self.assertEqual(again.data["skipped"][0]["reason"], "Already paid.")
+
+    def test_bulk_invoices_render_every_selected_order(self):
+        first, second = self._bulk_setup(orders=2)
+        response = self.client.get(f"/api/v1/staff/orders/invoices/?ids={first.id},{second.id}")
+        self.assertEqual(response.status_code, 200)
+        body = response.content.decode()
+        self.assertIn(first.number, body)
+        self.assertIn(second.number, body)
+        self.assertIn("not a GST tax invoice", body)
+        self.assertEqual(self.client.get("/api/v1/staff/orders/invoices/?ids=").status_code, 400)
+
+    def test_inventory_rows_carry_category_and_filter_by_it(self):
+        staff = get_user_model().objects.create_user("inventory_staff", password="secret", is_staff=True)
+        self.client.force_authenticate(staff)
+        trousers = Product.objects.create(slug="wide-trousers", name="Wide Trousers", category="Trousers", brand="Yuvii", status="active")
+        Variant.objects.create(product=trousers, sku="YV-TRO-M", option_one="M", option_two="Olive", price_paise=129900, stock_on_hand=4)
+
+        rows = self.client.get("/api/v1/staff/variants/").data["results"]
+        self.assertEqual({row["sku"]: row["category"] for row in rows},
+                         {"YV-LIN-M": "Shirts", "YV-TRO-M": "Trousers"})
+
+        # The product list filters by category too.
+        products = self.client.get("/api/v1/staff/products/?category=trousers")
+        self.assertEqual([row["slug"] for row in products.data["results"]], ["wide-trousers"])
+        self.assertEqual(self.client.get("/api/v1/staff/products/?category=nothing").data["count"], 0)
+
+        only = self.client.get("/api/v1/staff/variants/?category=trousers")
+        self.assertEqual([row["sku"] for row in only.data["results"]], ["YV-TRO-M"])
+        # Category also matches the search box.
+        found = self.client.get("/api/v1/staff/variants/?search=shirt")
+        self.assertIn("YV-LIN-M", [row["sku"] for row in found.data["results"]])
+        self.assertEqual(self.client.get("/api/v1/staff/variants/?category=nothing").data["results"], [])
+
+    def _staff_with(self, username, permissions, role="custom"):
+        person = get_user_model().objects.create_user(username, password="secret", is_staff=True)
+        StaffProfile.objects.create(user=person, role=role, permissions=permissions)
+        return person
+
+    def test_permissions_are_enforced_not_just_displayed(self):
+        order, = self._bulk_setup(orders=1)
+        looker = self._staff_with("looker", ROLES["read_only"][2], role="read_only")
+        self.client.force_authenticate(looker)
+
+        # Read only can look at orders...
+        self.assertEqual(self.client.get("/api/v1/staff/orders/").status_code, 200)
+        # ...but cannot move, capture, refund or print them.
+        self.assertEqual(self.client.post(f"/api/v1/staff/orders/{order.id}/transition/",
+                                          {"status": "confirmed"}, format="json").status_code, 403)
+        self.assertEqual(self.client.post("/api/v1/staff/orders/bulk-transition/",
+                                          {"ids": [order.id], "status": "packed"}, format="json").status_code, 403)
+        self.assertEqual(self.client.post("/api/v1/staff/orders/bulk-capture/",
+                                          {"ids": [order.id]}, format="json").status_code, 403)
+        self.assertEqual(self.client.get(f"/api/v1/staff/orders/invoices/?ids={order.id}").status_code, 403)
+        # Nor edit the catalogue, see money, or reach staff administration.
+        self.assertEqual(self.client.post("/api/v1/staff/products/", {"name": "X"}, format="json").status_code, 403)
+        self.assertEqual(self.client.get("/api/v1/staff/payment-summary/").status_code, 403)
+        self.assertEqual(self.client.get("/api/v1/staff/members/").status_code, 403)
+        self.assertEqual(self.client.get("/api/v1/staff/permissions/").status_code, 403)
+        # The session tells the admin exactly what to show.
+        self.client.logout()
+        self.client.force_authenticate(looker)
+        self.assertEqual(self.client.get("/api/v1/staff/orders/").status_code, 200)
+
+    def test_fulfilment_staff_can_pack_but_not_touch_money(self):
+        order, = self._bulk_setup(orders=1)
+        packer = self._staff_with("packer", ROLES["fulfilment"][2], role="fulfilment")
+        self.client.force_authenticate(packer)
+        moved = self.client.post("/api/v1/staff/orders/bulk-transition/",
+                                 {"ids": [order.id], "status": "packed"}, format="json")
+        self.assertEqual(moved.status_code, 200, moved.data)
+        self.assertEqual(moved.data["updated"][0]["status"], "packed")
+        self.assertEqual(self.client.post(f"/api/v1/staff/orders/{order.id}/record-manual-payment/",
+                                          {"reference": "X"}, format="json").status_code, 403)
+        self.assertEqual(self.client.get("/api/v1/staff/return-summary/").status_code, 403)
+
+    def test_delivery_rates_are_granted_apart_from_store_settings(self):
+        rates_only = self._staff_with("rates", ["shipping.rates"])
+        self.client.force_authenticate(rates_only)
+        # Reading settings is allowed, because the rates live on that record.
+        self.assertEqual(self.client.get("/api/v1/staff/settings/").status_code, 200)
+        allowed = self.client.patch("/api/v1/staff/settings/", {"standard_shipping_fee_paise": 7900}, format="json")
+        self.assertEqual(allowed.status_code, 200, allowed.data)
+        self.assertEqual(StoreSettings.current().standard_shipping_fee_paise, 7900)
+        # Anything beyond the rates needs the settings permission.
+        refused = self.client.patch("/api/v1/staff/settings/", {"checkout_enabled": False}, format="json")
+        self.assertEqual(refused.status_code, 403)
+        self.assertTrue(StoreSettings.current().checkout_enabled)
+
+    def test_owner_keeps_everything_and_nobody_edits_their_own_access(self):
+        owner = get_user_model().objects.create_superuser("owner", password="secret")
+        manager = self._staff_with("manager", ROLES["manager"][2], role="manager")
+        self.client.force_authenticate(owner)
+
+        rows = {row["username"]: row for row in self.client.get("/api/v1/staff/members/").data}
+        self.assertTrue(rows["owner"]["is_owner"])
+        self.assertEqual(set(rows["owner"]["permissions"]), set(ALL_PERMISSIONS))
+        self.assertNotIn("staff.manage", rows["manager"]["permissions"])
+
+        # The owner cannot be demoted, and nobody can widen their own access.
+        self.assertEqual(self.client.patch(f"/api/v1/staff/members/{owner.id}/",
+                                           {"role": "read_only"}, format="json").status_code, 400)
+        granted = self.client.patch(f"/api/v1/staff/members/{manager.id}/",
+                                    {"role": "custom", "permissions": ["orders.view", "orders.refund"]}, format="json")
+        self.assertEqual(granted.status_code, 200, granted.data)
+        self.assertEqual(granted.data["permissions"], sorted(["orders.view", "orders.refund"]))
+        self.assertEqual(self.client.patch(f"/api/v1/staff/members/{manager.id}/",
+                                           {"permissions": ["orders.view", "not.a.permission"]}, format="json").status_code, 400)
+
+        self.client.force_authenticate(manager)
+        self.assertEqual(self.client.patch(f"/api/v1/staff/members/{manager.id}/",
+                                           {"role": "owner"}, format="json").status_code, 403)
+
+    def test_image_upload_accepts_a_browsed_file_and_refuses_junk(self):
+        import io as _io
+        from PIL import Image as _Image
+        from django.core.files.uploadedfile import SimpleUploadedFile
+
+        staff = self._staff_with("uploader", ["products.edit"])
+        self.client.force_authenticate(staff)
+        buffer = _io.BytesIO()
+        _Image.new("RGB", (8, 8), "white").save(buffer, format="PNG")
+        photo = SimpleUploadedFile("shirt.png", buffer.getvalue(), content_type="image/png")
+
+        response = self.client.post("/api/v1/staff/uploads/", {"image": photo, "folder": "products"}, format="multipart")
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertTrue(response.data["url"].endswith(".png"))
+        self.assertIn("products/", response.data["url"])
+
+        # A renamed non-image is rejected rather than stored.
+        fake = SimpleUploadedFile("evil.png", b"this is not an image", content_type="image/png")
+        bad = self.client.post("/api/v1/staff/uploads/", {"image": fake, "folder": "products"}, format="multipart")
+        self.assertEqual(bad.status_code, 400)
+        # Folders are restricted, so an upload cannot be written anywhere it likes.
+        buffer.seek(0)
+        stray = SimpleUploadedFile("x.png", buffer.getvalue(), content_type="image/png")
+        self.assertEqual(self.client.post("/api/v1/staff/uploads/", {"image": stray, "folder": "../secrets"},
+                                          format="multipart").status_code, 400)
+
+        # Someone with no editing permission cannot upload at all.
+        looker = self._staff_with("looker_upload", ["orders.view"])
+        self.client.force_authenticate(looker)
+        buffer.seek(0)
+        denied = SimpleUploadedFile("y.png", buffer.getvalue(), content_type="image/png")
+        self.assertEqual(self.client.post("/api/v1/staff/uploads/", {"image": denied, "folder": "products"},
+                                          format="multipart").status_code, 403)
+
+    def test_shipping_rate_follows_delivery_state(self):
+        items = [{"productId": "linen-shirt", "option": "M", "quantity": 1}]
+        settings = StoreSettings.current()
+        settings.standard_shipping_fee_paise = 9900
+        settings.home_state = "Tamil Nadu"
+        settings.home_state_shipping_fee_paise = None
+        settings.save()
+
+        def shipping(state):
+            response = self.client.post("/api/v1/checkout/quote/", {"items": items, "pincode": "600001", "state": state}, format="json")
+            self.assertEqual(response.status_code, 200, response.data)
+            return response.data["shipping_paise"]
+
+        # An unset home-state rate keeps every state on the rest-of-India rate.
+        self.assertEqual(shipping("Tamil Nadu"), 9900)
+
+        settings.home_state_shipping_fee_paise = 4900
+        settings.save()
+        self.assertEqual(shipping("Tamil Nadu"), 4900)
+        self.assertEqual(shipping("tamilnadu"), 4900)
+        self.assertEqual(shipping("TAMIL  NADU"), 4900)
+        self.assertEqual(shipping("Kerala"), 9900)
+        # A quote taken before the address is entered must not under-charge.
+        self.assertEqual(shipping(""), 9900)
+
+        # An explicit zero is a deliberate free home-state rate, not an unset one.
+        settings.home_state_shipping_fee_paise = 0
+        settings.save()
+        self.assertEqual(shipping("Tamil Nadu"), 0)
+        self.assertEqual(shipping("Kerala"), 9900)
+
+    def test_scheduled_collection_discount_and_staff_preview(self):
+        collection = Collection.objects.create(slug="linen-edit", title="Linen edit", is_active=True)
+        collection.products.add(self.product)
+        future = Coupon.objects.create(code="LATER20", kind="percent", value=20, starts_at=timezone.now()+timedelta(days=1))
+        future.collections.add(collection)
+        cart = {"items": [{"productId": "linen-shirt", "option": "M", "quantity": 1}], "pincode": "600001", "coupon_code": "LATER20"}
+        self.assertEqual(self.client.post("/api/v1/checkout/quote/", cart, format="json").status_code, 400)
+        future.starts_at = timezone.now()-timedelta(minutes=1)
+        future.save(update_fields=["starts_at"])
+        user = get_user_model().objects.create_user("discount_manager", password="secret", is_staff=True)
+        self.client.force_authenticate(user)
+        preview = self.client.post(f"/api/v1/staff/coupons/{future.id}/preview/", {"items": cart["items"], "pincode": "600001"}, format="json")
+        self.assertEqual(preview.status_code, 200, preview.data)
+        self.assertEqual(preview.data["discount_paise"], 29980)
+
+    def test_staff_reporting_and_order_fulfilment(self):
+        response = self.client.post("/api/v1/orders/", self.payload, format="json", HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()))
+        self.assertEqual(response.status_code, 201)
+        user = get_user_model().objects.create_user("manager", password="secret", is_staff=True)
+        self.client.force_authenticate(user)
+        payments = self.client.get("/api/v1/staff/payment-summary/")
+        self.assertEqual(payments.status_code, 200)
+        self.assertEqual(payments.data["breakdown"]["cod_due"]["count"], 1)
+        self.assertNotIn("key_secret", payments.data["razorpay"])
+        shipping = self.client.get("/api/v1/staff/shipping/?queue=ready")
+        self.assertEqual(shipping.status_code, 200)
+        self.assertFalse(shipping.data["provider"]["configured"])
+        self.assertNotIn("api_key", shipping.data["provider"])
+        self.assertEqual(self.client.get('/api/v1/staff/products/?search=YV-LIN-M').data['count'], 1)
+        self.assertEqual(self.client.get('/api/v1/staff/products/?category=Shirts&status=active').data['count'], 1)
+        self.assertEqual(self.client.get('/api/v1/staff/products/?category=Invalid').data['count'], 0)
+        dashboard = self.client.get("/api/v1/staff/dashboard/")
+        self.assertEqual(dashboard.status_code, 200)
+        self.assertEqual(dashboard.data["total_orders"], 1)
+        self.assertEqual(dashboard.data["total_customers"], 1)
+        order = Order.objects.first()
+        self.assertEqual(self.client.get('/api/v1/staff/orders/?status=open').data['count'], 1)
+        self.assertEqual(self.client.get('/api/v1/staff/orders/?search=600001').data['count'], 1)
+        self.assertEqual(self.client.get('/api/v1/staff/orders/?status=delivered').data['count'], 0)
+        self.assertEqual(self.client.get('/api/v1/staff/orders/?status=invalid').status_code, 400)
+        for target in ["confirmed", "processing", "packed"]:
+            result = self.client.post(f"/api/v1/staff/orders/{order.id}/transition/", {"status": target}, format="json")
+            self.assertEqual(result.status_code, 200, result.data)
+        shipped = self.client.post(f"/api/v1/staff/orders/{order.id}/transition/", {"status": "shipped", "tracking_number": "SHIP123"}, format="json")
+        self.assertEqual(shipped.status_code, 200, shipped.data)
+        delivered = self.client.post(f"/api/v1/staff/orders/{order.id}/transition/", {"status": "delivered"}, format="json")
+        self.assertEqual(delivered.status_code, 200, delivered.data)
+        self.assertEqual(self.client.post(f"/api/v1/staff/orders/{order.id}/collect_cod/").status_code, 200)
+        payments = self.client.get("/api/v1/staff/payment-summary/")
+        self.assertEqual(payments.data["breakdown"]["paid"]["count"], 1)
+        summary = self.client.get(f"/api/v1/staff/orders/{order.id}/invoice/")
+        self.assertEqual(summary.status_code, 200)
+        self.assertContains(summary, "not a GST tax invoice")
+        dashboard = self.client.get("/api/v1/staff/dashboard/")
+        self.assertEqual(dashboard.data["total_sales_paise"], 309700)
+        self.assertEqual(dashboard.data["previous_sales_paise"], 0)
+        self.assertEqual(len(dashboard.data["revenue_chart"]), 30)
+        # The Orders, Customers and Products cards each plot a daily series.
+        activity = dashboard.data["activity_chart"]
+        self.assertEqual(len(activity), 30)
+        self.assertEqual(sorted(activity[0].keys()), ["customers", "day", "orders", "products"])
+        today = timezone.localdate().isoformat()
+        placed_today = next(row for row in activity if row["day"] == today)
+        self.assertEqual(placed_today["orders"], Order.objects.filter(created_at__date=today).count())
+        # Two orders from the same mobile count as one customer for the day.
+        self.assertEqual(placed_today["customers"], Order.objects.filter(created_at__date=today).values("mobile").distinct().count())
+        self.assertEqual(sum(row["products"] for row in activity), Product.objects.count())
+        self.assertEqual(self.client.get("/api/v1/staff/dashboard/?days=7").data["period"]["days"], 7)
+        self.assertEqual(self.client.get("/api/v1/staff/dashboard/?days=8").status_code, 400)

@@ -1,0 +1,314 @@
+from django.conf import settings
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.core.validators import URLValidator
+from rest_framework import serializers
+
+from .models import Category, Collection, Coupon, HomeBanner, Order, OrderItem, Product, ReturnRequest, StoreSettings, Variant
+
+
+class PublicProductSerializer(serializers.ModelSerializer):
+    id = serializers.CharField(source="slug", read_only=True)
+    price = serializers.SerializerMethodField()
+    image = serializers.SerializerMethodField()
+    options = serializers.SerializerMethodField()
+    gallery = serializers.SerializerMethodField()
+    in_stock = serializers.SerializerMethodField()
+    compare_at = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Product
+        fields = ["id", "name", "category", "brand", "price", "compare_at", "image", "gallery",
+                  "options", "in_stock", "featured", "tags", "description", "video_url"]
+
+    def get_price(self, product):
+        prices = [v.price_paise for v in product.variants.all() if v.is_active]
+        return min(prices) / 100 if prices else 0
+
+    def get_image(self, product):
+        # a same-origin path, for the reason given on PublicBannerSerializer
+        return product.image.url if product.image else product.image_url
+
+    def get_compare_at(self, product):
+        """The struck-through price, only when it is genuinely higher."""
+        prices = [v.price_paise for v in product.variants.all() if v.is_active]
+        compare = [v.compare_at_paise for v in product.variants.all() if v.is_active and v.compare_at_paise]
+        if not prices or not compare:
+            return None
+        best = max(compare)
+        return best / 100 if best > min(prices) else None
+
+    def get_gallery(self, product):
+        return product.gallery_urls or []
+
+    def get_in_stock(self, product):
+        return any(v.is_active and v.stock_on_hand > 0 for v in product.variants.all())
+
+    def get_options(self, product):
+        """Every buyable choice, with its own price and availability."""
+        return [{
+            "id": v.option_one or v.sku,
+            "label": v.option_label or product.name,
+            "price": v.price_paise / 100,
+            "in_stock": v.stock_on_hand > 0,
+            "sku": v.sku,
+        } for v in product.variants.all() if v.is_active]
+
+
+class PublicCollectionSerializer(serializers.ModelSerializer):
+    image = serializers.SerializerMethodField()
+    products = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Collection
+        fields = ["slug", "title", "description", "image", "products"]
+
+    def get_image(self, collection):
+        # a same-origin path, for the reason given on PublicBannerSerializer
+        return collection.image.url if collection.image else collection.image_url
+
+    def get_products(self, collection):
+        available = {product.id: product.slug for product in collection.products.filter(status=Product.Status.ACTIVE)}
+        ordered = [available.pop(product_id) for product_id in collection.product_order if product_id in available]
+        return ordered + list(available.values())
+
+
+class StoredMediaURLField(serializers.CharField):
+    """A picture or video address: a link, or a file uploaded through the admin.
+
+    `image_url` is a `URLField` on the model, so DRF validated every value as a
+    full URL. The upload endpoint returns a stored path (`/media/banners/x.jpg`),
+    which meant browsing for a file uploaded it and then the save was refused
+    with "Enter a valid URL" — in the banner, product, category and collection
+    editors alike. A stored path under MEDIA_URL is accepted here; anything else
+    still has to be a real http(s) address.
+    """
+
+    def __init__(self, **kwargs):
+        kwargs.setdefault("required", False)
+        kwargs.setdefault("allow_blank", True)
+        kwargs.setdefault("max_length", 500)
+        super().__init__(**kwargs)
+
+    def run_validation(self, data=serializers.empty):
+        value = super().run_validation(data)
+        text = (value or "").strip()
+        if not text:
+            return ""
+        media = settings.MEDIA_URL if settings.MEDIA_URL.startswith("/") else f"/{settings.MEDIA_URL}"
+        if text.startswith(media):
+            return text
+        try:
+            URLValidator(schemes=["http", "https"])(text)
+        except DjangoValidationError:
+            raise serializers.ValidationError(
+                "Enter a link starting with http:// or https://, or upload a file."
+            )
+        return text
+
+
+class PublicBannerSerializer(serializers.ModelSerializer):
+    image = serializers.SerializerMethodField()
+
+    class Meta:
+        model = HomeBanner
+        fields = ["title", "subtitle", "eyebrow", "button_label", "placement", "section", "image", "link_url"]
+
+    def get_image(self, banner):
+        # A same-origin path, not an absolute one. `build_absolute_uri` pins the
+        # URL to the host Django was reached on, which is 127.0.0.1 in dev: the
+        # image then loads only in a browser on this machine and 404s on a phone
+        # or any other device on the network. The dev server proxies /media and
+        # in production the same host serves it, so a path works everywhere.
+        return banner.image.url if banner.image else banner.image_url
+
+
+class PublicCategorySerializer(serializers.ModelSerializer):
+    products = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Category
+        fields = ["name", "slug", "description", "headline", "image_url", "eyebrow", "seo_title", "seo_description", "show_in_navigation", "products"]
+
+    def get_products(self, category):
+        return list(category.products.filter(status=Product.Status.ACTIVE).values_list("slug", flat=True))
+
+
+class LineInputSerializer(serializers.Serializer):
+    productId = serializers.SlugField()
+    option = serializers.CharField(max_length=60, allow_blank=True)
+    quantity = serializers.IntegerField(min_value=1, max_value=10)
+
+
+class QuoteInputSerializer(serializers.Serializer):
+    items = LineInputSerializer(many=True, allow_empty=False)
+    pincode = serializers.RegexField(r"^[0-9]{6}$", error_messages={"invalid": "Enter exactly six digits."})
+    state = serializers.CharField(max_length=100, required=False, allow_blank=True)
+    coupon_code = serializers.CharField(max_length=40, required=False, allow_blank=True)
+
+
+class PlaceOrderSerializer(QuoteInputSerializer):
+    name = serializers.CharField(max_length=120)
+    phone = serializers.RegexField(r"^[0-9]{10}$", error_messages={"invalid": "Enter a 10-digit mobile number."})
+    address = serializers.CharField(max_length=240)
+    city = serializers.CharField(max_length=100)
+    state = serializers.CharField(max_length=100)
+    # Manual payment is recorded by staff, never chosen by a customer.
+    payment_method = serializers.ChoiceField(choices=[
+        (Order.PaymentMethod.COD, Order.PaymentMethod.COD.label),
+        (Order.PaymentMethod.ONLINE, Order.PaymentMethod.ONLINE.label),
+    ])
+    whatsapp_opt_in = serializers.BooleanField(required=False, default=False)
+
+
+class AdminVariantSerializer(serializers.ModelSerializer):
+    product_name = serializers.CharField(source="product.name", read_only=True)
+    product_brand = serializers.CharField(source="product.brand", read_only=True)
+    product_image = serializers.ImageField(source="product.image", read_only=True)
+    product_image_url = serializers.URLField(source="product.image_url", read_only=True)
+    category = serializers.CharField(source="product.category", read_only=True)
+    class Meta:
+        model = Variant
+        fields = ["id", "product", "product_name", "product_brand", "product_image", "product_image_url", "category", "sku", "option_one", "option_two", "price_paise", "compare_at_paise", "cost_paise", "barcode", "weight_grams", "length_cm", "width_cm", "height_cm", "stock_on_hand", "is_active", "sort_order"]
+        read_only_fields = ["stock_on_hand"]
+
+
+class AdminProductSerializer(serializers.ModelSerializer):
+    image_url = StoredMediaURLField()
+    variants = AdminVariantSerializer(many=True, read_only=True)
+
+    class Meta:
+        model = Product
+        fields = ["id", "slug", "name", "category", "category_ref", "description", "brand", "tags", "seo_title", "seo_description", "color", "color_hex", "image", "image_url", "gallery_urls", "video_url", "option_one_name", "option_two_name", "status", "featured", "variants", "created_at", "updated_at"]
+        read_only_fields = ["created_at", "updated_at"]
+
+
+class AdminCollectionSerializer(serializers.ModelSerializer):
+    image_url = StoredMediaURLField()
+    class Meta:
+        model = Collection
+        fields = "__all__"
+
+    def validate(self, attrs):
+        products = attrs.get("products")
+        order = attrs.get("product_order")
+        if products is not None:
+            product_ids = [product.id for product in products]
+            if order is None:
+                attrs["product_order"] = product_ids
+            elif len(order) != len(set(order)) or set(order) != set(product_ids):
+                raise serializers.ValidationError({"product_order": "Product order must contain every selected product exactly once."})
+        elif order is not None and self.instance:
+            product_ids = set(self.instance.products.values_list("id", flat=True))
+            if len(order) != len(set(order)) or set(order) != product_ids:
+                raise serializers.ValidationError({"product_order": "Product order must contain every selected product exactly once."})
+        return attrs
+
+
+class AdminSettingsSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = StoreSettings
+        fields = ["checkout_enabled", "cod_enabled", "tax_policy_confirmed", "store_name", "standard_shipping_fee_paise", "home_state", "home_state_shipping_fee_paise", "free_shipping_threshold_paise", "contact_email", "contact_phone", "gst_number", "return_policy", "privacy_policy", "terms", "hidden_sections"]
+
+
+class StockAdjustmentSerializer(serializers.Serializer):
+    delta = serializers.IntegerField()
+    reason = serializers.ChoiceField(choices=[("received", "Received"), ("correction", "Correction"), ("damage", "Damage"), ("return", "Return")])
+    note = serializers.CharField(max_length=250)
+
+    def validate_delta(self, value):
+        if value == 0:
+            raise serializers.ValidationError("Adjustment must be non-zero.")
+        return value
+
+    def validate(self, attrs):
+        reason, delta = attrs["reason"], attrs["delta"]
+        if reason in {"received", "return"} and delta < 0:
+            raise serializers.ValidationError({"delta": "Receiving and return restocks must add units."})
+        if reason == "damage" and delta > 0:
+            raise serializers.ValidationError({"delta": "Damaged stock must remove units."})
+        return attrs
+
+
+class OrderItemSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = OrderItem
+        fields = ["sku", "name", "option_one", "option_two", "unit_price_paise", "quantity", "line_total_paise"]
+
+
+class AdminOrderSerializer(serializers.ModelSerializer):
+    items = OrderItemSerializer(many=True, read_only=True)
+
+    class Meta:
+        model = Order
+        fields = ["id", "public_id", "number", "guest_name", "mobile", "street_address", "city", "state", "pincode", "status", "payment_method", "payment_status", "subtotal_paise", "discount_paise", "coupon_code", "shipping_paise", "total_paise", "razorpay_order_id", "razorpay_payment_id", "manual_payment_reference", "late_refund_id", "payment_expires_at", "paid_at", "icarry_shipment_id", "courier", "tracking_number", "tracking_url", "staff_note", "created_at", "updated_at", "items"]
+        read_only_fields = ["id", "public_id", "number", "guest_name", "mobile", "street_address", "city", "state", "pincode", "payment_method", "payment_status", "subtotal_paise", "discount_paise", "coupon_code", "shipping_paise", "total_paise", "paid_at", "created_at", "updated_at", "items"]
+
+
+class AdminReturnSerializer(serializers.ModelSerializer):
+    order_number = serializers.CharField(source="order.number", read_only=True)
+    customer_name = serializers.CharField(source="order.guest_name", read_only=True)
+    payment_method = serializers.CharField(source="order.payment_method", read_only=True)
+    customer_mobile = serializers.CharField(source="order.mobile", read_only=True)
+    order_total_paise = serializers.IntegerField(source="order.total_paise", read_only=True)
+    order_status = serializers.CharField(source="order.status", read_only=True)
+    order_created_at = serializers.DateTimeField(source="order.created_at", read_only=True)
+    tracking_number = serializers.CharField(source="order.tracking_number", read_only=True)
+    order_items = serializers.SerializerMethodField()
+
+    def get_order_items(self, obj):
+        return [{"name": item.name, "sku": item.sku, "option": item.option_one, "quantity": item.quantity} for item in obj.order.items.all()]
+
+    class Meta:
+        model = ReturnRequest
+        fields = ["id", "order", "order_number", "customer_name", "customer_mobile", "order_total_paise", "order_status", "order_created_at", "tracking_number", "order_items", "payment_method", "reason", "status", "staff_note", "razorpay_refund_id", "refund_status", "created_at", "updated_at"]
+        read_only_fields = fields
+
+
+class AdminCategorySerializer(serializers.ModelSerializer):
+    image_url = StoredMediaURLField()
+    class Meta:
+        model = Category
+        fields = "__all__"
+
+    def validate_parent(self, value):
+        if self.instance and value:
+            cursor = value
+            while cursor:
+                if cursor.pk == self.instance.pk:
+                    raise serializers.ValidationError("A category cannot contain itself.")
+                cursor = cursor.parent
+        return value
+
+
+class AdminCouponSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Coupon
+        fields = "__all__"
+        read_only_fields = ["times_used"]
+
+    def validate(self, attrs):
+        kind = attrs.get("kind", getattr(self.instance, "kind", None))
+        value = attrs.get("value", getattr(self.instance, "value", 0))
+        if kind == Coupon.Kind.PERCENT and not 1 <= value <= 100:
+            raise serializers.ValidationError({"value": "Percentage must be from 1 to 100."})
+        if kind == Coupon.Kind.FIXED and value < 1:
+            raise serializers.ValidationError({"value": "Fixed discount must be positive paise."})
+        starts_at = attrs.get("starts_at", getattr(self.instance, "starts_at", None))
+        expires_at = attrs.get("expires_at", getattr(self.instance, "expires_at", None))
+        if starts_at and expires_at and expires_at <= starts_at:
+            raise serializers.ValidationError({"expires_at": "End date must be after the start date."})
+        return attrs
+
+
+class AdminBannerSerializer(serializers.ModelSerializer):
+    image_url = StoredMediaURLField()
+    class Meta:
+        model = HomeBanner
+        fields = "__all__"
+
+    def validate(self, attrs):
+        image = attrs.get("image", getattr(self.instance, "image", None))
+        image_url = attrs.get("image_url", getattr(self.instance, "image_url", ""))
+        if not image and not image_url:
+            raise serializers.ValidationError({"image_url": "Add an uploaded image or image URL before saving."})
+        return attrs

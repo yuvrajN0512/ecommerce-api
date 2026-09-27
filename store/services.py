@@ -1,0 +1,281 @@
+"""Pricing and stock operations shared by the API and admin."""
+
+import hashlib
+import json
+import os
+from datetime import timedelta
+
+from django.db import transaction
+from django.db.models import F
+from django.utils import timezone
+from rest_framework.exceptions import APIException, ValidationError
+
+from .integrations import create_razorpay_order
+from .models import Coupon, NotificationEvent, Order, OrderItem, Product, StockMovement, StoreSettings, Variant
+
+
+class Conflict(APIException):
+    status_code = 409
+    default_detail = "The request conflicts with the current store state."
+
+
+def queue_notification(order, event_type):
+    if order.whatsapp_opt_in:
+        NotificationEvent.objects.get_or_create(order=order, event_type=event_type, channel="whatsapp")
+
+
+def _lines(data, lock=False):
+    requested = {}
+    for item in data["items"]:
+        key = (item["productId"], item["option"])
+        requested[key] = requested.get(key, 0) + item["quantity"]
+        if requested[key] > 10:
+            raise ValidationError({"items": "Maximum 10 units per product and option."})
+    queryset = Variant.objects.select_related("product", "product__category_ref").filter(
+        product__slug__in={slug for slug, _ in requested},
+        product__status=Product.Status.ACTIVE,
+        is_active=True,
+    ).order_by("id")
+    if lock:
+        queryset = queryset.select_for_update()
+    # Evaluated once: re-iterating a select_for_update() queryset would lock again.
+    variants = list(queryset)
+    found = {(v.product.slug, v.option_one): v for v in variants}
+    # PublicProductSerializer publishes an option's id as `option_one or sku`, so a
+    # single-variant product (option_one == "") reaches us keyed by its SKU. Register
+    # that alias too, without letting it displace a real option_one of the same name.
+    for v in variants:
+        found.setdefault((v.product.slug, v.sku), v)
+    lines = []
+    for key, quantity in sorted(requested.items()):
+        variant = found.get(key)
+        if variant is None:
+            raise ValidationError({"items": f"{key[0]} ({key[1]}) is unavailable."})
+        if variant.stock_on_hand < quantity:
+            raise Conflict(f"Only {variant.stock_on_hand} units remain for {variant.sku}.")
+        lines.append((variant, quantity))
+    return lines
+
+
+def quote(data, lock=False):
+    lines = _lines(data, lock=lock)
+    subtotal = sum(v.price_paise * quantity for v, quantity in lines)
+    settings = StoreSettings.current()
+    state = data.get("state", "")
+    store_fee = settings.shipping_fee_paise_for_state(state)
+    # Delivery is priced per product type. A cart can hold several categories, so the
+    # dearest applicable rate carries the order: one parcel, one rate, and adding a
+    # small item never raises what a big one already costs. Categories without their
+    # own rate fall back to the store rate.
+    line_fees = [
+        settings.category_fee_paise_for_state(variant.product.category_ref, state)
+        for variant, _ in lines
+    ]
+    state_fee = max((fee if fee is not None else store_fee for fee in line_fees), default=store_fee)
+    shipping = 0 if settings.free_shipping_threshold_paise and subtotal >= settings.free_shipping_threshold_paise else state_fee
+    discount = 0
+    coupon_code = data.get("coupon_code", "").strip().upper()
+    if coupon_code:
+        queryset = Coupon.objects.filter(code__iexact=coupon_code, is_active=True)
+        if lock:
+            queryset = queryset.select_for_update()
+        coupon = queryset.first()
+        if not coupon or (coupon.starts_at and coupon.starts_at > timezone.now()) or (coupon.expires_at and coupon.expires_at <= timezone.now()) or (coupon.usage_limit is not None and coupon.times_used >= coupon.usage_limit):
+            raise ValidationError({"coupon_code": "This coupon is unavailable or expired."})
+        if subtotal < coupon.minimum_order_paise:
+            raise ValidationError({"coupon_code": "This order does not meet the coupon minimum."})
+        product_ids = set(coupon.products.values_list("id", flat=True))
+        category_ids = set(coupon.categories.values_list("id", flat=True))
+        collection_product_ids = set(Product.objects.filter(collections__in=coupon.collections.all()).values_list("id", flat=True))
+        eligible = sum(v.price_paise * quantity for v, quantity in lines if (not product_ids and not category_ids and not collection_product_ids) or v.product_id in product_ids or v.product.category_ref_id in category_ids or v.product_id in collection_product_ids)
+        if not eligible:
+            raise ValidationError({"coupon_code": "This coupon does not apply to these products."})
+        if coupon.kind == Coupon.Kind.PERCENT:
+            discount = eligible * coupon.value // 100
+        elif coupon.kind == Coupon.Kind.FIXED:
+            discount = min(eligible, coupon.value)
+        else:
+            shipping = 0
+    return {
+        "items": [
+            {"productId": v.product.slug, "sku": v.sku, "name": v.product.name,
+             "option_one": v.option_one, "option_two": v.option_two, "quantity": quantity,
+             "unit_price_paise": v.price_paise, "line_total_paise": v.price_paise * quantity}
+            for v, quantity in lines
+        ],
+        "subtotal_paise": subtotal,
+        "discount_paise": discount,
+        "coupon_code": coupon_code,
+        "shipping_paise": shipping,
+        "total_paise": subtotal - discount + shipping,
+        "cod_available": settings.cod_enabled,
+        "online_available": bool(os.getenv("RAZORPAY_KEY_ID") and os.getenv("RAZORPAY_KEY_SECRET")),
+    }, lines
+
+
+@transaction.atomic
+def place_order(data, idempotency_key):
+    fingerprint = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+    previous = Order.objects.filter(idempotency_key=idempotency_key).first()
+    if previous:
+        if previous.request_hash != fingerprint:
+            raise Conflict("This idempotency key was used for a different order.")
+        if previous.status == Order.Status.CANCELLED:
+            raise Conflict("This payment attempt has expired. Start a new checkout.")
+        return previous, False
+    settings = StoreSettings.current()
+    if not settings.checkout_enabled or not settings.tax_policy_confirmed:
+        raise Conflict("Checkout has not been enabled by the store owner.")
+    is_cod = data["payment_method"] == Order.PaymentMethod.COD
+    if is_cod and not settings.cod_enabled:
+        raise ValidationError({"payment_method": "Cash on delivery is currently unavailable."})
+    priced, lines = quote(data, lock=True)
+    order = Order.objects.create(
+        idempotency_key=idempotency_key, request_hash=fingerprint,
+        guest_name=data["name"], mobile=data["phone"], street_address=data["address"],
+        whatsapp_opt_in=data.get("whatsapp_opt_in", False),
+        whatsapp_opt_in_at=timezone.now() if data.get("whatsapp_opt_in") else None,
+        city=data["city"], state=data["state"], pincode=data["pincode"],
+        payment_method=data["payment_method"], payment_status=Order.PaymentStatus.COD_DUE if is_cod else Order.PaymentStatus.PENDING,
+        payment_expires_at=None if is_cod else timezone.now() + timedelta(minutes=30),
+        subtotal_paise=priced["subtotal_paise"], discount_paise=priced["discount_paise"],
+        coupon_code=priced["coupon_code"], shipping_paise=priced["shipping_paise"],
+        total_paise=priced["total_paise"],
+    )
+    if priced["coupon_code"]:
+        Coupon.objects.filter(code__iexact=priced["coupon_code"]).update(times_used=F("times_used") + 1)
+    for variant, quantity in lines:
+        OrderItem.objects.create(
+            order=order, variant=variant, sku=variant.sku, name=variant.product.name,
+            option_one=variant.option_one, option_two=variant.option_two, unit_price_paise=variant.price_paise,
+            quantity=quantity, line_total_paise=variant.price_paise * quantity,
+        )
+        variant.stock_on_hand -= quantity
+        variant.save(update_fields=["stock_on_hand"])
+        StockMovement.objects.create(variant=variant, delta=-quantity, reason=StockMovement.Reason.ORDER, order=order)
+    if not is_cod:
+        order.razorpay_order_id = create_razorpay_order(order)
+        order.save(update_fields=["razorpay_order_id", "updated_at"])
+    if is_cod:
+        queue_notification(order, "order_placed")
+    return order, True
+
+
+@transaction.atomic
+def mark_order_paid(razorpay_order_id, payment):
+    order = Order.objects.select_for_update().get(razorpay_order_id=razorpay_order_id)
+    if (payment.get("order_id") != razorpay_order_id or payment.get("status") != "captured"
+            or payment.get("currency") != "INR" or payment.get("amount") != order.total_paise):
+        raise ValidationError({"payment": "Captured payment details do not match this order."})
+    if order.status == Order.Status.CANCELLED:
+        raise Conflict("This order was cancelled. Review payment for a refund.")
+    if order.payment_status == Order.PaymentStatus.PAID:
+        if order.razorpay_payment_id != payment.get("id"):
+            raise Conflict("A different payment is already recorded for this order.")
+        return order
+    order.payment_status = Order.PaymentStatus.PAID
+    order.razorpay_payment_id = payment["id"]
+    order.paid_at = timezone.now()
+    order.save(update_fields=["payment_status", "razorpay_payment_id", "paid_at", "updated_at"])
+    queue_notification(order, "payment_received")
+    queue_notification(order, "order_placed")
+    return order
+
+
+@transaction.atomic
+def adjust_stock(variant_id, delta, reason, note, actor):
+    variant = Variant.objects.select_for_update().get(pk=variant_id)
+    if variant.stock_on_hand + delta < 0:
+        raise Conflict("Adjustment would make stock negative.")
+    variant.stock_on_hand += delta
+    variant.save(update_fields=["stock_on_hand"])
+    StockMovement.objects.create(variant=variant, delta=delta, reason=reason, note=note, actor=actor)
+    return variant
+
+
+# An order may be put on hold from any stage before dispatch, and resumes to the
+# stage it would have been at. Shipping is only reachable once it is packed again.
+ORDER_TRANSITIONS = {
+    Order.Status.PLACED: {Order.Status.CONFIRMED, Order.Status.PACKED, Order.Status.ON_HOLD, Order.Status.CANCELLED},
+    Order.Status.CONFIRMED: {Order.Status.PROCESSING, Order.Status.ON_HOLD, Order.Status.CANCELLED},
+    Order.Status.PROCESSING: {Order.Status.PACKED, Order.Status.ON_HOLD, Order.Status.CANCELLED},
+    Order.Status.ON_HOLD: {Order.Status.CONFIRMED, Order.Status.PROCESSING, Order.Status.PACKED, Order.Status.CANCELLED},
+    Order.Status.PACKED: {Order.Status.SHIPPED, Order.Status.ON_HOLD, Order.Status.CANCELLED},
+    Order.Status.SHIPPED: {Order.Status.DELIVERED, Order.Status.RETURNED},
+    Order.Status.DELIVERED: {Order.Status.RETURNED},
+}
+
+
+def status_route(current, target):
+    """Shortest run of allowed steps from `current` to `target`, or [] if there is none.
+
+    Staff pick an outcome ("in progress"), not each intermediate step, so a bulk
+    action walks the order through the stages between. Every step still goes
+    through change_order_status, so none of its rules are bypassed.
+    """
+    if current == target:
+        return []
+    queue, seen = [(current, [])], {current}
+    while queue:
+        node, path = queue.pop(0)
+        for nxt in sorted(ORDER_TRANSITIONS.get(node, set())):
+            if nxt in seen:
+                continue
+            route = path + [nxt]
+            if nxt == target:
+                return route
+            seen.add(nxt)
+            queue.append((nxt, route))
+    return []
+
+
+@transaction.atomic
+def change_order_status(order_id, status, tracking_number=None, staff_note=None):
+    order = Order.objects.select_for_update().get(pk=order_id)
+    if order.payment_status in {Order.PaymentStatus.PENDING, Order.PaymentStatus.FAILED} and status != Order.Status.CANCELLED:
+        raise Conflict("Payment must be captured before fulfilment.")
+    if status not in ORDER_TRANSITIONS.get(order.status, set()):
+        raise Conflict(f"Cannot change {order.status} to {status}.")
+    if status == Order.Status.CANCELLED and not (
+        order.payment_method == Order.PaymentMethod.COD
+        or (order.payment_method == Order.PaymentMethod.MANUAL and order.payment_status != Order.PaymentStatus.PAID)
+    ):
+        raise Conflict("Paid orders require payment and refund reconciliation before cancellation. Contact support for manual review.")
+    if status == Order.Status.SHIPPED and not (tracking_number or order.tracking_number):
+        raise ValidationError({"tracking_number": "A tracking number is required before shipping."})
+    if status == Order.Status.CANCELLED:
+        for item in order.items.select_related("variant").order_by("variant_id"):
+            variant = Variant.objects.select_for_update().get(pk=item.variant_id)
+            variant.stock_on_hand += item.quantity
+            variant.save(update_fields=["stock_on_hand"])
+            StockMovement.objects.create(variant=variant, delta=item.quantity, reason=StockMovement.Reason.CANCELLATION, order=order)
+    order.status = status
+    if tracking_number is not None:
+        order.tracking_number = tracking_number
+    if staff_note is not None:
+        order.staff_note = staff_note
+    order.save()
+    if status in {Order.Status.CANCELLED, Order.Status.SHIPPED, Order.Status.DELIVERED}:
+        queue_notification(order, f"order_{status}")
+    return order
+
+
+@transaction.atomic
+def release_unpaid_order(order_id):
+    """Close an old, provider-verified, never-attempted checkout."""
+    order = Order.objects.select_for_update().get(pk=order_id)
+    if (order.payment_method == Order.PaymentMethod.COD or order.payment_status != Order.PaymentStatus.PENDING
+            or order.status != Order.Status.PLACED or not order.payment_expires_at
+            or order.payment_expires_at > timezone.now() - timedelta(days=7)):
+        raise Conflict("Only old, unpaid online orders can be closed.")
+    for item in order.items.select_related("variant").order_by("variant_id"):
+        variant = Variant.objects.select_for_update().get(pk=item.variant_id)
+        variant.stock_on_hand += item.quantity
+        variant.save(update_fields=["stock_on_hand"])
+        StockMovement.objects.create(variant=variant, delta=item.quantity, reason=StockMovement.Reason.CANCELLATION, order=order, note="Unpaid checkout closed after Razorpay review")
+    order.status = Order.Status.CANCELLED
+    order.payment_status = Order.PaymentStatus.FAILED
+    order.staff_note = "Unpaid online checkout closed after provider review. A late capture requires refund review."
+    order.save(update_fields=["status", "payment_status", "staff_note", "updated_at"])
+    queue_notification(order, "order_cancelled")
+    return order

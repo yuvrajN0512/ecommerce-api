@@ -1,0 +1,1254 @@
+import uuid
+import json
+import hmac
+import hashlib
+import os
+from PIL import Image, UnidentifiedImageError
+
+from datetime import datetime, time, timedelta
+from html import escape
+
+from django.db.models import Count, Max, Min, Q, Sum
+from django.db import transaction
+from django.core.files.storage import default_storage
+from django.db.models.functions import TruncDate
+from django.http import HttpResponse, JsonResponse
+from django.utils import timezone
+from rest_framework import generics, status, viewsets
+from rest_framework.decorators import action, api_view, parser_classes, permission_classes, throttle_classes
+from django.contrib.auth import get_user_model
+from django.shortcuts import get_object_or_404
+from rest_framework.parsers import FormParser, MultiPartParser
+from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import PermissionDenied
+from rest_framework.permissions import AllowAny, IsAdminUser
+from rest_framework.response import Response
+from rest_framework.throttling import AnonRateThrottle
+
+from .models import Category, Collection, Coupon, HomeBanner, NotificationEvent, Order, OrderItem, Product, ReturnRequest, StaffProfile, StockMovement, StoreSettings, Variant
+from .integrations import book_icarry_shipment, fetch_razorpay_order, fetch_razorpay_order_payments, fetch_razorpay_payment, refund_razorpay_payment, razorpay_keys, verify_payment_signature, verify_webhook_signature
+from .serializers import (AdminCollectionSerializer, AdminOrderSerializer, AdminProductSerializer,
+                          AdminSettingsSerializer, AdminVariantSerializer,
+                          AdminCategorySerializer, AdminCouponSerializer, AdminBannerSerializer, AdminReturnSerializer,
+                          PlaceOrderSerializer, PublicCollectionSerializer, PublicProductSerializer, PublicBannerSerializer, PublicCategorySerializer,
+                          QuoteInputSerializer, StockAdjustmentSerializer)
+from .permissions import ALL_PERMISSIONS, CATALOGUE, ROLES, StaffPermission, permissions_for_user, require_permission
+from .services import Conflict, adjust_stock, change_order_status, mark_order_paid, place_order, quote, release_unpaid_order, queue_notification, status_route
+
+
+def health(request):
+    return JsonResponse({"status": "ok"})
+
+
+class ProductList(generics.ListAPIView):
+    permission_classes = [AllowAny]
+    serializer_class = PublicProductSerializer
+    queryset = Product.objects.filter(status=Product.Status.ACTIVE, variants__is_active=True).distinct().prefetch_related("variants")
+
+    def get_queryset(self):
+        queryset = self.queryset.all()
+        if category := self.request.query_params.get("category"):
+            queryset = queryset.filter(category__iexact=category)
+        if brand := self.request.query_params.get("brand"):
+            queryset = queryset.filter(brand__iexact=brand)
+        if category := self.request.query_params.get("category"):
+            queryset = queryset.filter(category__iexact=category)
+        if search := self.request.query_params.get("search"):
+            queryset = queryset.filter(name__icontains=search)
+        return queryset
+
+
+class ProductDetail(generics.RetrieveAPIView):
+    permission_classes = [AllowAny]
+    serializer_class = PublicProductSerializer
+    lookup_field = "slug"
+    queryset = ProductList.queryset
+
+
+class CollectionList(generics.ListAPIView):
+    permission_classes = [AllowAny]
+    serializer_class = PublicCollectionSerializer
+    queryset = Collection.objects.filter(is_active=True)
+
+
+class BannerList(generics.ListAPIView):
+    """Published banners for one placement.
+
+    The admin has always offered two: the hero carousel and the promotional
+    strips that sit between the homepage sections. `?placement=` chooses, and
+    an unknown value falls back to the hero rather than returning everything.
+    """
+
+    permission_classes = [AllowAny]
+    serializer_class = PublicBannerSerializer
+
+    def get_queryset(self):
+        wanted = self.request.query_params.get("placement", HomeBanner.Placement.HERO)
+        if wanted not in HomeBanner.Placement.values:
+            wanted = HomeBanner.Placement.HERO
+        return HomeBanner.objects.filter(is_active=True, placement=wanted)
+
+
+class CategoryPageList(generics.ListAPIView):
+    permission_classes = [AllowAny]
+    serializer_class = PublicCategorySerializer
+    queryset = Category.objects.filter(is_active=True).prefetch_related("products")
+
+
+class CategoryPageDetail(generics.RetrieveAPIView):
+    permission_classes = [AllowAny]
+    serializer_class = PublicCategorySerializer
+    lookup_field = "slug"
+    queryset = Category.objects.filter(is_active=True).prefetch_related("products")
+
+
+@api_view(["POST"])
+@permission_classes([AllowAny])
+def checkout_quote(request):
+    serializer = QuoteInputSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    priced, _ = quote(serializer.validated_data)
+    return Response(priced)
+
+
+@api_view(["POST"])
+@permission_classes([AllowAny])
+def checkout_order(request):
+    serializer = PlaceOrderSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    try:
+        key = uuid.UUID(request.headers.get("Idempotency-Key", ""))
+    except ValueError:
+        raise ValidationError({"Idempotency-Key": "Send a UUID idempotency key."})
+    order, created = place_order(serializer.validated_data, key)
+    checkout = {}
+    if order.razorpay_order_id:
+        public_key, _ = razorpay_keys()
+        checkout = {"razorpay_key_id": public_key, "razorpay_order_id": order.razorpay_order_id, "payment_expires_at": order.payment_expires_at}
+    return Response(
+        {"order_id": str(order.public_id), "number": order.number, "status": order.status,
+         "payment_method": order.payment_method, "payment_status": order.payment_status, "total_paise": order.total_paise, **checkout},
+        status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
+    )
+
+
+@api_view(["POST"])
+@permission_classes([AllowAny])
+def verify_razorpay_payment(request):
+    provider_order_id = str(request.data.get("razorpay_order_id", ""))
+    payment_id = str(request.data.get("razorpay_payment_id", ""))
+    signature = str(request.data.get("razorpay_signature", ""))
+    if not provider_order_id or not payment_id or not signature or not verify_payment_signature(provider_order_id, payment_id, signature):
+        raise ValidationError({"payment": "Payment signature could not be verified."})
+    payment = fetch_razorpay_payment(payment_id)
+    order = mark_order_paid(provider_order_id, payment)
+    return Response({"order_id": str(order.public_id), "number": order.number, "payment_status": order.payment_status, "total_paise": order.total_paise})
+
+
+@api_view(["POST"])
+@permission_classes([AllowAny])
+def razorpay_webhook(request):
+    if not verify_webhook_signature(request.body, request.headers.get("X-Razorpay-Signature", "")):
+        raise PermissionDenied("Invalid webhook signature.")
+    try:
+        event = json.loads(request.body)
+    except ValueError:
+        raise ValidationError({"event": "Invalid JSON."})
+    if event.get("event") == "payment.captured":
+        payment = event.get("payload", {}).get("payment", {}).get("entity", {})
+        if payment.get("order_id") and Order.objects.filter(razorpay_order_id=payment["order_id"]).exists():
+            with transaction.atomic():
+                order = Order.objects.select_for_update().get(razorpay_order_id=payment["order_id"])
+                if order.status == Order.Status.CANCELLED:
+                    if (payment.get("status") != "captured" or payment.get("amount") != order.total_paise
+                            or payment.get("currency") != "INR" or not payment.get("id")):
+                        raise ValidationError({"payment": "Late payment details do not match the order."})
+                    if order.late_refund_id and order.razorpay_payment_id != payment["id"]:
+                        raise ValidationError({"payment": "A second late payment needs manual review."})
+                    if not order.late_refund_id:
+                        result = refund_razorpay_payment(payment["id"], order.total_paise, f"late-{order.id}")
+                        order.razorpay_payment_id = payment["id"]
+                        order.late_refund_id = result["id"]
+                        order.payment_status = Order.PaymentStatus.REFUNDED if result.get("status") == "processed" else Order.PaymentStatus.PAID
+                        order.staff_note = "Late payment captured after stock release; Razorpay refund requested. Review provider status."
+                        order.save(update_fields=["razorpay_payment_id", "late_refund_id", "payment_status", "staff_note", "updated_at"])
+                else:
+                    mark_order_paid(payment["order_id"], payment)
+    if event.get("event") == "refund.processed":
+        refund = event.get("payload", {}).get("refund", {}).get("entity", {})
+        item = ReturnRequest.objects.select_related("order").filter(razorpay_refund_id=refund.get("id", "")).first()
+        if item and refund.get("status") == "processed" and refund.get("amount") == item.order.total_paise:
+            item.refund_status = "processed"
+            item.status = ReturnRequest.Status.REFUNDED
+            item.save(update_fields=["refund_status", "status", "updated_at"])
+            item.order.payment_status = Order.PaymentStatus.REFUNDED
+            item.order.status = Order.Status.REFUNDED
+            item.order.save(update_fields=["payment_status", "status", "updated_at"])
+            queue_notification(item.order, "refund_processed")
+        late_order = Order.objects.filter(late_refund_id=refund["id"], status=Order.Status.CANCELLED).first() if refund.get("id") else None
+        if late_order and refund.get("status") == "processed" and refund.get("amount") == late_order.total_paise:
+            late_order.payment_status = Order.PaymentStatus.REFUNDED
+            late_order.staff_note = "Late payment was refunded after the unpaid order was closed."
+            late_order.save(update_fields=["payment_status", "staff_note", "updated_at"])
+            queue_notification(late_order, "refund_processed")
+    return Response({"received": True})
+
+
+class GuestOrderThrottle(AnonRateThrottle):
+    rate = "30/hour"
+
+
+@api_view(["GET"])
+@permission_classes([AllowAny])
+def store_policies(request):
+    """The policy text and contact details the storefront footer links to.
+
+    Deliberately narrow: only what a shopper is entitled to read. The staff
+    settings endpoint carries operational flags that must not be public.
+    """
+    settings = StoreSettings.current()
+    return Response({
+        "store_name": settings.store_name,
+        "contact_email": settings.contact_email,
+        "contact_phone": settings.contact_phone,
+        "gst_number": settings.gst_number,
+        "privacy_policy": settings.privacy_policy,
+        "terms": settings.terms,
+        "return_policy": settings.return_policy,
+    })
+
+
+@api_view(["POST"])
+@permission_classes([AllowAny])
+@throttle_classes([GuestOrderThrottle])
+def guest_order_lookup(request):
+    number = str(request.data.get("order_number", "")).strip().upper()
+    mobile = str(request.data.get("mobile", "")).strip()
+    if not number or len(number) > 24 or not (len(mobile) == 10 and mobile.isdigit()):
+        raise ValidationError({"order": "Enter a valid order number and 10-digit mobile number."})
+    order = Order.objects.prefetch_related("items").filter(number=number, mobile=mobile).first()
+    if not order:
+        raise ValidationError({"order": "No order was found for these details."})
+    return_request = ReturnRequest.objects.filter(order=order).first()
+    return Response({
+        "number": order.number,
+        "created_at": order.created_at,
+        "status": order.status,
+        "payment_method": order.payment_method,
+        "payment_status": order.payment_status,
+        "total_paise": order.total_paise,
+        "courier": order.courier,
+        "tracking_number": order.tracking_number,
+        "tracking_url": order.tracking_url,
+        "items": [{"name": item.name, "option_one": item.option_one, "option_two": item.option_two,
+                   "quantity": item.quantity, "line_total_paise": item.line_total_paise}
+                  for item in order.items.all()],
+        "return_status": return_request.status if return_request else None,
+        "refund_status": return_request.refund_status if return_request else None,
+    })
+
+
+@api_view(["POST"])
+@permission_classes([AllowAny])
+@throttle_classes([GuestOrderThrottle])
+def request_return(request):
+    number = str(request.data.get("order_number", "")).strip().upper()
+    mobile = str(request.data.get("mobile", "")).strip()
+    reason = str(request.data.get("reason", "")).strip()
+    if not reason or len(reason) > 1000:
+        raise ValidationError({"reason": "Enter a reason of up to 1,000 characters."})
+    order = Order.objects.filter(number=number, mobile=mobile, status=Order.Status.DELIVERED).first()
+    if not order:
+        raise ValidationError({"order": "A delivered order with these details was not found."})
+    item, created = ReturnRequest.objects.get_or_create(order=order, defaults={"reason": reason})
+    return Response({"request_id": item.id, "status": item.status}, status=status.HTTP_201_CREATED if created else status.HTTP_200_OK)
+
+
+@api_view(["POST"])
+@permission_classes([AllowAny])
+@throttle_classes([GuestOrderThrottle])
+def return_status(request):
+    item = ReturnRequest.objects.filter(order__number=str(request.data.get("order_number", "")).strip().upper(), order__mobile=str(request.data.get("mobile", "")).strip()).first()
+    if not item:
+        raise ValidationError({"order": "No return request was found for these details."})
+    return Response({"request_id": item.id, "status": item.status, "refund_status": item.refund_status})
+
+
+@api_view(["POST"])
+@permission_classes([AllowAny])
+def icarry_callback(request):
+    expected = os.getenv("ICARRY_CALLBACK_TOKEN", "").strip()
+    received = str(request.data.get("token", ""))
+    if not expected or not hmac.compare_digest(expected, received) or request.data.get("client_name") != "icarry":
+        raise PermissionDenied("Invalid iCarry callback token.")
+    if request.data.get("callback_type") != "sync_status":
+        return Response({"received": True})
+    order = Order.objects.filter(icarry_shipment_id=str(request.data.get("shipment_id", "")), number=str(request.data.get("client_order_id", ""))).first()
+    if not order:
+        raise ValidationError({"shipment": "Unknown shipment."})
+    code = str(request.data.get("status", ""))
+    if code == "3" and order.status in {Order.Status.CONFIRMED, Order.Status.PROCESSING, Order.Status.PACKED}:
+        order.status = Order.Status.SHIPPED
+    elif code == "21" and order.status == Order.Status.SHIPPED:
+        order.status = Order.Status.DELIVERED
+    elif code == "23":
+        order.staff_note = "iCarry reported return to origin. Review manually."
+    else:
+        return Response({"received": True})
+    order.save(update_fields=["status", "staff_note", "updated_at"])
+    if order.status in {Order.Status.SHIPPED, Order.Status.DELIVERED}:
+        queue_notification(order, f"order_{order.status}")
+    return Response({"received": True})
+
+
+@api_view(["GET", "POST"])
+@permission_classes([AllowAny])
+def whatsapp_webhook(request):
+    if request.method == "GET":
+        token = os.getenv("WHATSAPP_VERIFY_TOKEN", "")
+        if (not token or request.query_params.get("hub.mode") != "subscribe"
+                or not hmac.compare_digest(token, request.query_params.get("hub.verify_token", ""))):
+            raise PermissionDenied("Invalid WhatsApp verification token.")
+        return HttpResponse(request.query_params.get("hub.challenge", ""), content_type="text/plain")
+    secret = os.getenv("WHATSAPP_APP_SECRET", "")
+    signature = request.headers.get("X-Hub-Signature-256", "")
+    if not secret or not signature.startswith("sha256="):
+        raise PermissionDenied("Missing WhatsApp webhook signature.")
+    expected = "sha256=" + hmac.new(secret.encode(), request.body, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, signature):
+        raise PermissionDenied("Invalid WhatsApp webhook signature.")
+    try:
+        data = json.loads(request.body)
+    except ValueError:
+        raise ValidationError({"body": "Invalid JSON."})
+    if data.get("object") != "whatsapp_business_account":
+        return Response({"received": True})
+    priority = {"submitted": 0, "sent": 1, "delivered": 2, "read": 3}
+    for entry in data.get("entry", []):
+        for change in entry.get("changes", []):
+            value = change.get("value", {})
+            for incoming in value.get("messages", []):
+                if str(incoming.get("text", {}).get("body", "")).strip().upper() in {"STOP", "UNSUBSCRIBE"}:
+                    mobile = str(incoming.get("from", ""))
+                    if mobile.startswith("91") and len(mobile) == 12 and mobile.isdigit():
+                        orders = Order.objects.filter(mobile=mobile[2:])
+                        orders.update(whatsapp_opt_in=False)
+                        NotificationEvent.objects.filter(order__in=orders, status="pending").update(status="suppressed")
+            for state in value.get("statuses", []):
+                new_status = state.get("status")
+                event = NotificationEvent.objects.filter(provider_reference=state.get("id", "")).exclude(provider_reference="").first()
+                if not event or new_status not in {"sent", "delivered", "read", "failed"}:
+                    continue
+                if new_status == "failed":
+                    if event.status not in {"delivered", "read"}:
+                        event.status = "failed"
+                        event.error = str(state.get("errors", ""))[:500]
+                elif priority.get(new_status, 0) > priority.get(event.status, 0):
+                    event.status = new_status
+                event.save(update_fields=["status", "error", "updated_at"])
+    return Response({"received": True})
+
+
+UPLOAD_FOLDERS = {"products", "collections", "banners", "categories"}
+UPLOAD_FORMATS = {"JPEG": "jpg", "PNG": "png", "WEBP": "webp"}
+MAX_UPLOAD_BYTES = 5 * 1024 * 1024
+# A hero slide can be a short silent clip. Only the banner carries one, and the
+# storefront picks the element to render from the file's extension, so the
+# extension has to be one it recognises and has to match what is really inside.
+VIDEO_FOLDERS = {"banners"}
+MAX_VIDEO_BYTES = 20 * 1024 * 1024
+VIDEO_SIGNATURES = {
+    "mp4": [(4, b"ftyp")],
+    "m4v": [(4, b"ftyp")],
+    "mov": [(4, b"ftyp")],
+    "webm": [(0, bytes.fromhex("1a45dfa3"))],
+}
+# Anyone who may edit something that carries a picture may upload one.
+UPLOAD_PERMISSIONS = {"products.edit", "collections.manage", "categories.manage", "content.manage"}
+
+
+def save_uploaded_image(file, folder):
+    """Validate a browsed file and store it, returning the URL to save on the record."""
+    if file.size > MAX_UPLOAD_BYTES:
+        raise ValidationError({"image": "Each photo must be 5 MB or smaller."})
+    try:
+        with Image.open(file) as image:
+            image.verify()
+            suffix = UPLOAD_FORMATS.get(image.format)
+    except (UnidentifiedImageError, OSError, ValueError):
+        suffix = None
+    if not suffix:
+        raise ValidationError({"image": "Use a valid JPG, PNG or WebP photo."})
+    file.seek(0)
+    path = default_storage.save(f"{folder}/{uuid.uuid4().hex}.{suffix}", file)
+    return default_storage.url(path)
+
+
+def save_uploaded_video(file, folder):
+    """Validate a browsed clip and store it, returning the URL to save on the record."""
+    if folder not in VIDEO_FOLDERS:
+        raise ValidationError({"video": "Videos can only be used on banners."})
+    if file.size > MAX_VIDEO_BYTES:
+        raise ValidationError({"video": "Each video must be 20 MB or smaller."})
+    suffix = (file.name.rsplit(".", 1)[-1] if "." in file.name else "").lower()
+    signatures = VIDEO_SIGNATURES.get(suffix)
+    if not signatures:
+        raise ValidationError({"video": "Use an MP4, WebM, MOV or M4V video."})
+    # The name is chosen by whoever uploads, so check the bytes agree with it
+    # rather than trusting the extension or the browser's content type.
+    file.seek(0)
+    head = file.read(16)
+    if not any(head[at:at + len(magic)] == magic for at, magic in signatures):
+        raise ValidationError({"video": "That file is not the video format its name claims."})
+    file.seek(0)
+    path = default_storage.save(f"{folder}/{uuid.uuid4().hex}.{suffix}", file)
+    return default_storage.url(path)
+
+
+@api_view(["POST"])
+@permission_classes([IsAdminUser])
+@parser_classes([MultiPartParser, FormParser])
+def staff_upload_image(request):
+    """Upload one picture, or a banner clip, chosen from the staff member's computer."""
+    if not (UPLOAD_PERMISSIONS & permissions_for_user(request.user)):
+        raise PermissionDenied("Your account does not have permission to upload images.")
+    folder = str(request.data.get("folder", "products")).strip()
+    if folder not in UPLOAD_FOLDERS:
+        raise ValidationError({"folder": "Unknown upload folder."})
+    video = request.FILES.get("video")
+    if video:
+        return Response({"url": save_uploaded_video(video, folder), "kind": "video"}, status=201)
+    file = request.FILES.get("image")
+    if not file:
+        raise ValidationError({"image": "Choose a photo to upload."})
+    return Response({"url": save_uploaded_image(file, folder), "kind": "image"}, status=201)
+
+
+class StaffModelViewSet(viewsets.ModelViewSet):
+    permission_classes = [IsAdminUser]
+
+
+class StaffProductViewSet(StaffModelViewSet):
+    permission_classes = [StaffPermission]
+    required_permission = "products.view"
+    permission_map = {"list": "products.view", "retrieve": "products.view", "create": "products.edit", "update": "products.edit", "partial_update": "products.edit", "destroy": "products.delete", "upload_gallery": "products.edit"}
+    queryset = Product.objects.all().prefetch_related("variants")
+    serializer_class = AdminProductSerializer
+
+    @action(detail=True, methods=["post"], url_path="upload-gallery")
+    def upload_gallery(self, request, pk=None):
+        product = self.get_object()
+        files = request.FILES.getlist("images")
+        if not files or len(files) > 8:
+            raise ValidationError({"images": "Choose between 1 and 8 product photos."})
+        if len(product.gallery_urls) + len(files) > 20:
+            raise ValidationError({"images": "A product can have up to 20 gallery photos."})
+        urls = list(product.gallery_urls)
+        for file in files:
+            urls.append(save_uploaded_image(file, "products/gallery"))
+        product.gallery_urls = urls
+        product.save(update_fields=["gallery_urls", "updated_at"])
+        return Response(self.get_serializer(product).data)
+
+    def get_queryset(self):
+        queryset = super().get_queryset()
+        if self.action != "list":
+            return queryset
+        params = self.request.query_params
+        if term := params.get("search", "").strip():
+            queryset = queryset.filter(Q(name__icontains=term) | Q(slug__icontains=term) | Q(brand__icontains=term) | Q(category__icontains=term) | Q(variants__sku__icontains=term)).distinct()
+        if product_status := params.get("status", "").strip():
+            if product_status not in Product.Status.values:
+                raise ValidationError({"status": "Invalid product status filter."})
+            queryset = queryset.filter(status=product_status)
+        if category := params.get("category", "").strip():
+            queryset = queryset.filter(category__iexact=category)
+        return queryset
+
+    def perform_destroy(self, instance):
+        # Preserve existing order and stock history when a product is removed from sale.
+        instance.status = Product.Status.ARCHIVED
+        instance.save(update_fields=["status", "updated_at"])
+
+
+class StaffVariantViewSet(StaffModelViewSet):
+    permission_classes = [StaffPermission]
+    required_permission = "products.view"
+    permission_map = {"list": "products.view", "retrieve": "products.view", "create": "products.edit", "update": "products.edit", "partial_update": "products.edit", "destroy": "products.edit", "adjust": "inventory.adjust"}
+    queryset = Variant.objects.all().select_related("product")
+    serializer_class = AdminVariantSerializer
+
+    def get_queryset(self):
+        queryset = super().get_queryset()
+        if self.action != "list":
+            return queryset
+        params = self.request.query_params
+        if term := params.get("search", "").strip():
+            queryset = queryset.filter(Q(sku__icontains=term) | Q(product__name__icontains=term) | Q(product__brand__icontains=term) | Q(option_one__icontains=term) | Q(product__category__icontains=term))
+        if stock := params.get("stock", "").strip():
+            if stock == "low":
+                queryset = queryset.filter(is_active=True, stock_on_hand__gt=0, stock_on_hand__lte=5)
+            elif stock == "out":
+                queryset = queryset.filter(is_active=True, stock_on_hand=0)
+            elif stock != "all":
+                raise ValidationError({"stock": "Choose all, low or out."})
+        if category := params.get("category", "").strip():
+            queryset = queryset.filter(product__category__iexact=category)
+        return queryset
+
+    @action(detail=True, methods=["post"])
+    def adjust(self, request, pk=None):
+        serializer = StockAdjustmentSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        variant = adjust_stock(pk, actor=request.user, **serializer.validated_data)
+        return Response(self.get_serializer(variant).data)
+
+
+class StaffCollectionViewSet(StaffModelViewSet):
+    permission_classes = [StaffPermission]
+    required_permission = "products.view"
+    permission_map = {"list": "products.view", "retrieve": "products.view", "create": "collections.manage", "update": "collections.manage", "partial_update": "collections.manage", "destroy": "collections.manage"}
+    queryset = Collection.objects.all()
+    serializer_class = AdminCollectionSerializer
+
+
+class StaffCategoryViewSet(StaffModelViewSet):
+    permission_classes = [StaffPermission]
+    required_permission = "products.view"
+    permission_map = {"list": "products.view", "retrieve": "products.view", "create": "categories.manage", "update": "categories.manage", "partial_update": "categories.manage", "destroy": "categories.manage"}
+    queryset = Category.objects.all()
+    serializer_class = AdminCategorySerializer
+
+    def destroy(self, request, *args, **kwargs):
+        """Refuse politely instead of raising ProtectedError.
+
+        Product.category_ref and Category.parent are both PROTECT, so deleting a
+        category that is still in use would surface as a 500. Staff get a message
+        naming what still points at it, and nothing is cascaded away behind them.
+        """
+        category = self.get_object()
+        products = Product.objects.filter(category_ref=category).count()
+        children = Category.objects.filter(parent=category).count()
+        if products or children:
+            blockers = []
+            if products:
+                blockers.append(f"{products} product{'s' if products != 1 else ''}")
+            if children:
+                blockers.append(f"{children} sub-categor{'ies' if children != 1 else 'y'}")
+            raise Conflict(
+                f"“{category.name}” still holds {' and '.join(blockers)}. "
+                "Move or delete them first, or switch the page off instead of deleting it."
+            )
+        return super().destroy(request, *args, **kwargs)
+
+
+class StaffCouponViewSet(StaffModelViewSet):
+    permission_classes = [StaffPermission]
+    required_permission = "discounts.manage"
+    permission_map = {"list": "discounts.manage", "retrieve": "discounts.manage", "create": "discounts.manage", "update": "discounts.manage", "partial_update": "discounts.manage", "destroy": "discounts.manage"}
+    queryset = Coupon.objects.all()
+    serializer_class = AdminCouponSerializer
+
+    @action(detail=True, methods=["post"])
+    def preview(self, request, pk=None):
+        coupon = self.get_object()
+        serializer = QuoteInputSerializer(data={**request.data, "coupon_code": coupon.code})
+        serializer.is_valid(raise_exception=True)
+        priced, _ = quote(serializer.validated_data)
+        return Response(priced)
+
+
+class StaffBannerViewSet(StaffModelViewSet):
+    permission_classes = [StaffPermission]
+    required_permission = "content.manage"
+    permission_map = {"list": "content.manage", "retrieve": "content.manage", "create": "content.manage", "update": "content.manage", "partial_update": "content.manage", "destroy": "content.manage"}
+    queryset = HomeBanner.objects.all()
+    serializer_class = AdminBannerSerializer
+
+
+def _reason(error):
+    """Flatten a DRF validation error or conflict into one readable sentence."""
+    detail = getattr(error, "detail", None)
+    if isinstance(detail, dict):
+        return " ".join(str(item) for values in detail.values() for item in (values if isinstance(values, list) else [values]))
+    if isinstance(detail, list):
+        return " ".join(str(item) for item in detail)
+    return str(detail or error)
+
+
+class StaffOrderViewSet(viewsets.ReadOnlyModelViewSet):
+    permission_classes = [StaffPermission]
+    required_permission = "orders.view"
+    permission_map = {"list": "orders.view", "retrieve": "orders.view", "create": "orders.edit", "update": "orders.edit", "partial_update": "orders.edit", "destroy": "orders.edit", "transition": "orders.edit", "bulk_transition": "orders.edit", "bulk_capture": "orders.capture_payment", "record_manual_payment": "orders.capture_payment", "collect_cod": "orders.capture_payment", "review_payment": "orders.capture_payment", "close_unpaid": "orders.capture_payment", "book_icarry": "shipping.book", "ship_manually": "shipping.book", "invoice": "orders.print", "invoices": "orders.print"}
+    queryset = Order.objects.all().prefetch_related("items")
+    serializer_class = AdminOrderSerializer
+
+    def get_queryset(self):
+        queryset = super().get_queryset()
+        if self.action != "list":
+            return queryset
+        params = self.request.query_params
+        if term := params.get("search", "").strip():
+            queryset = queryset.filter(Q(number__icontains=term) | Q(guest_name__icontains=term) | Q(mobile__icontains=term) | Q(pincode__icontains=term))
+        if status_filter := params.get("status", "").strip():
+            statuses = {"open": [Order.Status.PLACED, Order.Status.CONFIRMED, Order.Status.PROCESSING, Order.Status.PACKED],
+                        "returns": [Order.Status.RETURNED, Order.Status.REFUNDED]}
+            if status_filter in statuses:
+                queryset = queryset.filter(status__in=statuses[status_filter])
+            elif status_filter in Order.Status.values:
+                queryset = queryset.filter(status=status_filter)
+            else:
+                raise ValidationError({"status": "Invalid order status filter."})
+        if payment := params.get("payment", "").strip():
+            if payment not in Order.PaymentStatus.values:
+                raise ValidationError({"payment": "Invalid payment status filter."})
+            queryset = queryset.filter(payment_status=payment)
+        if method := params.get("method", "").strip():
+            if method not in Order.PaymentMethod.values:
+                raise ValidationError({"method": "Invalid payment method filter."})
+            queryset = queryset.filter(payment_method=method)
+        return queryset
+
+    @action(detail=True, methods=["post"])
+    def transition(self, request, pk=None):
+        target = request.data.get("status")
+        if target not in Order.Status.values:
+            raise ValidationError({"status": "Invalid order status."})
+        order = change_order_status(pk, target, request.data.get("tracking_number"), request.data.get("staff_note"))
+        return Response(self.get_serializer(order).data)
+
+    def _selected(self, request):
+        ids = request.data.get("ids")
+        if not isinstance(ids, list) or not ids:
+            raise ValidationError({"ids": "Select at least one order."})
+        if len(ids) > 100:
+            raise ValidationError({"ids": "Select at most 100 orders at a time."})
+        orders = {order.id: order for order in Order.objects.filter(pk__in=ids)}
+        missing = [str(value) for value in ids if value not in orders]
+        if missing:
+            raise ValidationError({"ids": f"Unknown orders: {', '.join(missing)}."})
+        return [orders[value] for value in ids]
+
+    @action(detail=False, methods=["post"], url_path="bulk-transition")
+    def bulk_transition(self, request):
+        """Move every selected order to `status`, walking the stages in between."""
+        target = request.data.get("status")
+        if target not in Order.Status.values:
+            raise ValidationError({"status": "Invalid order status."})
+        updated, skipped = [], []
+        for order in self._selected(request):
+            if order.status == target:
+                skipped.append({"number": order.number, "reason": f"Already {order.get_status_display().lower()}."})
+                continue
+            route = status_route(order.status, target)
+            if not route:
+                skipped.append({"number": order.number, "reason": f"Cannot move {order.get_status_display().lower()} to {target.replace('_', ' ')}."})
+                continue
+            try:
+                for step in route:
+                    # Each hop runs the usual rules: payment, stock and tracking checks.
+                    changed = change_order_status(order.id, step, request.data.get("tracking_number"), None)
+                updated.append({"number": changed.number, "status": changed.status})
+            except (Conflict, ValidationError) as error:
+                skipped.append({"number": order.number, "reason": _reason(error)})
+        return Response({"updated": updated, "skipped": skipped})
+
+    @action(detail=False, methods=["post"], url_path="bulk-capture")
+    def bulk_capture(self, request):
+        """Record payment for the selected orders, by whatever means each one allows.
+
+        A delivered COD order is marked collected. An online order is re-checked
+        against Razorpay and marked paid only if the provider reports a capture.
+        """
+        captured, skipped = [], []
+        for order in self._selected(request):
+            if order.payment_status == Order.PaymentStatus.PAID:
+                skipped.append({"number": order.number, "reason": "Already paid."})
+                continue
+            if order.payment_method == Order.PaymentMethod.COD:
+                if order.status != Order.Status.DELIVERED or order.payment_status != Order.PaymentStatus.COD_DUE:
+                    skipped.append({"number": order.number, "reason": "COD is collected once the order is delivered."})
+                    continue
+                order.payment_status = Order.PaymentStatus.PAID
+                order.paid_at = timezone.now()
+                order.save(update_fields=["payment_status", "paid_at", "updated_at"])
+                queue_notification(order, "payment_received")
+                captured.append({"number": order.number, "amount_paise": order.total_paise})
+                continue
+            if order.payment_method == Order.PaymentMethod.MANUAL or not order.razorpay_order_id:
+                skipped.append({"number": order.number, "reason": "Record a manual payment on the order, with its reference."})
+                continue
+            try:
+                payments = fetch_razorpay_order_payments(order.razorpay_order_id)
+                paid = next((item for item in payments if item.get("status") == "captured"), None)
+                if not paid:
+                    skipped.append({"number": order.number, "reason": "Razorpay reports no captured payment."})
+                    continue
+                order = mark_order_paid(order.razorpay_order_id, paid)
+                captured.append({"number": order.number, "amount_paise": order.total_paise})
+            except Exception as error:  # provider or network failure must not fail the batch
+                skipped.append({"number": order.number, "reason": str(error) or "Could not reach Razorpay."})
+        return Response({"captured": captured, "skipped": skipped})
+
+    @action(detail=False, methods=["get"], url_path="invoices")
+    def invoices(self, request):
+        """One printable page holding every selected order summary."""
+        raw = request.query_params.get("ids", "")
+        ids = [value for value in raw.split(",") if value.isdigit()][:100]
+        if not ids:
+            raise ValidationError({"ids": "Select at least one order."})
+        orders = Order.objects.filter(pk__in=ids).prefetch_related("items")
+        if not orders:
+            raise ValidationError({"ids": "No matching orders."})
+        # Paperwork carries the configured store name, not a name baked into the code.
+        store_name = escape(StoreSettings.current().store_name or "")
+        blocks = []
+        for order in orders:
+            items = "".join(
+                f"<tr><td>{escape(item.name)}{(' · ' + escape(item.option_label)) if item.option_label else ''}</td><td>{item.quantity}</td><td>₹{item.line_total_paise / 100:,.2f}</td></tr>"
+                for item in order.items.all()
+            )
+            blocks.append(
+                f"<section><h1>{store_name} · Order summary</h1><p><strong>{escape(order.number)}</strong> · {order.created_at.strftime('%d %b %Y')}</p>"
+                f"<p>{escape(order.guest_name)}<br>{escape(order.street_address)}<br>{escape(order.city)}, {escape(order.state)} {escape(order.pincode)}<br>{escape(order.mobile)}</p>"
+                f"<table><thead><tr><th>Item</th><th>Qty</th><th>Amount</th></tr></thead><tbody>{items}</tbody></table>"
+                f"<div class='totals'>Subtotal ₹{order.subtotal_paise/100:,.2f}<br>Discount −₹{order.discount_paise/100:,.2f}<br>"
+                f"Shipping ₹{order.shipping_paise/100:,.2f}<br><strong>Total ₹{order.total_paise/100:,.2f}</strong><br>"
+                f"Payment: {escape(order.get_payment_status_display())}</div>"
+                f"<p class='note'>This printable order summary is not a GST tax invoice. Configure and verify tax invoice details before issuing one.</p></section>"
+            )
+        html = (f"<!doctype html><html><head><meta charset='utf-8'><title>{store_name} order summaries</title><style>"
+                "body{font:14px Arial;color:#243329;margin:0}section{max-width:760px;margin:0 auto;padding:40px 20px;page-break-after:always}"
+                "section:last-child{page-break-after:auto}h1{font-size:26px}table{width:100%;border-collapse:collapse;margin:24px 0}"
+                "td,th{padding:10px;border-bottom:1px solid #ddd;text-align:left}.totals{text-align:right;line-height:2}"
+                ".note{color:#8a6243;background:#fff4e7;padding:12px}</style></head><body>"
+                + "".join(blocks) + "<script>window.print()</script></body></html>")
+        return HttpResponse(html, content_type="text/html")
+
+    @action(detail=True, methods=["post"])
+    def review_payment(self, request, pk=None):
+        order = self.get_object()
+        if not order.razorpay_order_id:
+            raise ValidationError({"payment": "This order has no Razorpay payment attempt."})
+        provider_order = fetch_razorpay_order(order.razorpay_order_id)
+        payments = fetch_razorpay_order_payments(order.razorpay_order_id)
+        if (provider_order.get("id") != order.razorpay_order_id or provider_order.get("amount") != order.total_paise
+                or provider_order.get("currency") != "INR"):
+            raise ValidationError({"payment": "Razorpay order details do not match."})
+        captured = next((item for item in payments if item.get("status") == "captured"), None)
+        if captured and order.status != Order.Status.CANCELLED:
+            order = mark_order_paid(order.razorpay_order_id, captured)
+        return Response({"order": self.get_serializer(order).data, "provider_status": provider_order.get("status"),
+                         "attempts": provider_order.get("attempts", 0),
+                         "payments": [{"id": item.get("id"), "status": item.get("status"), "amount": item.get("amount")} for item in payments],
+                         "can_close": order.payment_status == Order.PaymentStatus.PENDING and order.status == Order.Status.PLACED
+                         and order.payment_expires_at and order.payment_expires_at <= timezone.now() - timedelta(days=7)
+                         and provider_order.get("status") == "created" and provider_order.get("attempts") == 0
+                         and provider_order.get("amount_paid") == 0 and not payments})
+
+    @action(detail=True, methods=["post"])
+    def close_unpaid(self, request, pk=None):
+        order = self.get_object()
+        if not order.razorpay_order_id:
+            raise ValidationError({"payment": "This is not an online order."})
+        provider_order = fetch_razorpay_order(order.razorpay_order_id)
+        payments = fetch_razorpay_order_payments(order.razorpay_order_id)
+        if (provider_order.get("id") != order.razorpay_order_id or provider_order.get("status") != "created"
+                or provider_order.get("amount") != order.total_paise or provider_order.get("currency") != "INR"
+                or provider_order.get("amount_paid") != 0 or provider_order.get("attempts") != 0 or payments):
+            raise ValidationError({"payment": "Provider shows a payment attempt or mismatch. Keep stock reserved and review manually."})
+        order = release_unpaid_order(order.id)
+        return Response(self.get_serializer(order).data)
+
+    @action(detail=True, methods=["post"], url_path="record-manual-payment")
+    def record_manual_payment(self, request, pk=None):
+        """Record money that arrived outside the store, against a reference.
+
+        Switching an order to manual is deliberate and auditable: it needs a
+        reference, refuses an order that is already paid, and refuses one whose
+        Razorpay attempt might still capture, so the same money is never counted twice.
+        """
+        order = self.get_object()
+        reference = str(request.data.get("reference", "")).strip()
+        if not reference:
+            raise ValidationError({"reference": "Enter the bank, UPI or receipt reference for this payment."})
+        if order.payment_status == Order.PaymentStatus.PAID:
+            raise ValidationError({"payment_status": "This order is already paid."})
+        if order.status in {Order.Status.CANCELLED, Order.Status.REFUNDED}:
+            raise ValidationError({"status": "This order is closed."})
+        if order.razorpay_order_id and order.payment_status == Order.PaymentStatus.PENDING:
+            raise ValidationError({"payment": "Review the Razorpay attempt before recording a manual payment, so one payment is not counted twice."})
+        order.payment_method = Order.PaymentMethod.MANUAL
+        order.payment_status = Order.PaymentStatus.PAID
+        order.manual_payment_reference = reference
+        order.paid_at = timezone.now()
+        order.save(update_fields=["payment_method", "payment_status", "manual_payment_reference", "paid_at", "updated_at"])
+        queue_notification(order, "payment_received")
+        return Response(self.get_serializer(order).data)
+
+    @action(detail=True, methods=["post"])
+    def collect_cod(self, request, pk=None):
+        order = self.get_object()
+        if order.payment_method != Order.PaymentMethod.COD or order.status != Order.Status.DELIVERED or order.payment_status != Order.PaymentStatus.COD_DUE:
+            raise ValidationError({"payment_status": "Only delivered, unpaid COD orders can be marked collected."})
+        order.payment_status = Order.PaymentStatus.PAID
+        order.paid_at = timezone.now()
+        order.save(update_fields=["payment_status", "paid_at", "updated_at"])
+        queue_notification(order, "payment_received")
+        return Response(self.get_serializer(order).data)
+
+    @action(detail=True, methods=["post"])
+    @transaction.atomic
+    def ship_manually(self, request, pk=None):
+        """Record a shipment handed to a courier by hand.
+
+        The same gates as a booked shipment apply, so a manual dispatch cannot skip
+        payment or jump ahead of packing. Saving the courier and tracking number is
+        what marks the order shipped; the transition then queues the customer's
+        notification exactly as a provider booking would.
+        """
+        order = Order.objects.select_for_update().get(pk=pk)
+        courier = str(request.data.get("courier", "")).strip()
+        tracking_number = str(request.data.get("tracking_number", "")).strip()
+        tracking_url = str(request.data.get("tracking_url", "")).strip()
+        if not courier:
+            raise ValidationError({"courier": "Name the courier this parcel went out with."})
+        if not tracking_number:
+            raise ValidationError({"tracking_number": "Enter the tracking number the courier gave you."})
+        if tracking_url and not tracking_url.startswith(("http://", "https://")):
+            raise ValidationError({"tracking_url": "A tracking link must start with http:// or https://."})
+        if order.status not in {Order.Status.CONFIRMED, Order.Status.PROCESSING, Order.Status.PACKED, Order.Status.SHIPPED}:
+            raise ValidationError({"status": "Confirm and prepare the order before shipping it."})
+        if order.payment_method != Order.PaymentMethod.COD and order.payment_status != Order.PaymentStatus.PAID:
+            raise ValidationError({"payment": "Record the payment before shipping."})
+        order.courier = courier
+        order.tracking_number = tracking_number
+        order.tracking_url = tracking_url
+        order.save(update_fields=["courier", "tracking_number", "tracking_url", "updated_at"])
+        if order.status != Order.Status.SHIPPED:
+            order = change_order_status(order.pk, Order.Status.SHIPPED, tracking_number=tracking_number)
+        return Response(self.get_serializer(order).data)
+
+    @action(detail=True, methods=["post"])
+    @transaction.atomic
+    def book_icarry(self, request, pk=None):
+        order = Order.objects.select_for_update().get(pk=pk)
+        if order.icarry_shipment_id:
+            return Response(self.get_serializer(order).data)
+        if order.status not in {Order.Status.CONFIRMED, Order.Status.PROCESSING, Order.Status.PACKED}:
+            raise ValidationError({"status": "Confirm and prepare the order before booking shipping."})
+        if order.payment_method != Order.PaymentMethod.COD and order.payment_status != Order.PaymentStatus.PAID:
+            raise ValidationError({"payment": "Record the payment before booking shipping."})
+        try:
+            pickup = int(os.getenv("ICARRY_PICKUP_ADDRESS_ID", ""))
+            state_code = str(request.data["state_code"]).strip().upper()
+            measures = {name: int(request.data[name]) for name in ("weight_grams", "length_cm", "width_cm", "height_cm")}
+        except (ValueError, KeyError):
+            raise ValidationError({"parcel": "Provide an iCarry pickup address ID, two-letter state code, weight and dimensions."})
+        if len(state_code) != 2 or not state_code.isalpha() or any(value <= 0 for value in measures.values()):
+            raise ValidationError({"parcel": "State code, weight and dimensions must be valid positive values."})
+        result = book_icarry_shipment(order, pickup_address_id=pickup, state_code=state_code, **measures)
+        order.icarry_shipment_id = str(result["shipment_id"])
+        order.tracking_number = str(result.get("awb") or "")
+        order.tracking_url = str(result.get("tracking_url") or "")
+        order.save(update_fields=["icarry_shipment_id", "tracking_number", "tracking_url", "updated_at"])
+        return Response(self.get_serializer(order).data)
+
+    @action(detail=True, methods=["get"])
+    def invoice(self, request, pk=None):
+        order = self.get_object()
+        store_name = escape(StoreSettings.current().store_name or "")
+        items = "".join(f"<tr><td>{escape(item.name)}{(' · ' + escape(item.option_label)) if item.option_label else ''}</td><td>{item.quantity}</td><td>₹{item.line_total_paise / 100:,.2f}</td></tr>" for item in order.items.all())
+        html = f"""<!doctype html><html><head><meta charset='utf-8'><title>{escape(order.number)} order summary</title><style>body{{font:14px Arial;max-width:760px;margin:50px auto;padding:20px;color:#243329}}h1{{font-size:30px}}table{{width:100%;border-collapse:collapse;margin:28px 0}}td,th{{padding:12px;border-bottom:1px solid #ddd;text-align:left}}.totals{{text-align:right;line-height:2}}.note{{color:#8a6243;background:#fff4e7;padding:12px}}</style></head><body><h1>{store_name} · Order summary</h1><p><strong>{escape(order.number)}</strong> · {order.created_at.strftime('%d %b %Y')}</p><p>{escape(order.guest_name)}<br>{escape(order.street_address)}<br>{escape(order.city)}, {escape(order.state)} {escape(order.pincode)}<br>{escape(order.mobile)}</p><table><thead><tr><th>Item</th><th>Qty</th><th>Amount</th></tr></thead><tbody>{items}</tbody></table><div class='totals'>Subtotal ₹{order.subtotal_paise/100:,.2f}<br>Discount −₹{order.discount_paise/100:,.2f}<br>Shipping ₹{order.shipping_paise/100:,.2f}<br><strong>Total ₹{order.total_paise/100:,.2f}</strong><br>Payment: {escape(order.get_payment_status_display())}</div><p class='note'>This printable order summary is not a GST tax invoice. Configure and verify tax invoice details before issuing one.</p><script>window.print()</script></body></html>"""
+        return HttpResponse(html, content_type="text/html")
+
+
+class StaffReturnViewSet(viewsets.ReadOnlyModelViewSet):
+    permission_classes = [StaffPermission]
+    required_permission = "orders.refund"
+    permission_map = {"list": "orders.refund", "retrieve": "orders.refund", "create": "orders.refund", "update": "orders.refund", "partial_update": "orders.refund", "destroy": "orders.refund"}
+    queryset = ReturnRequest.objects.select_related("order").all().order_by("-created_at")
+    serializer_class = AdminReturnSerializer
+
+    def get_queryset(self):
+        queryset = super().get_queryset().prefetch_related("order__items")
+        if self.action != "list":
+            return queryset
+        if status_filter := self.request.query_params.get("status", "").strip():
+            if status_filter not in ReturnRequest.Status.values:
+                raise ValidationError({"status": "Invalid return status filter."})
+            queryset = queryset.filter(status=status_filter)
+        if term := self.request.query_params.get("search", "").strip():
+            queryset = queryset.filter(Q(order__number__icontains=term) | Q(order__guest_name__icontains=term) | Q(order__mobile__icontains=term) | Q(reason__icontains=term))
+        return queryset
+
+    @action(detail=True, methods=["post"])
+    def transition(self, request, pk=None):
+        item = self.get_object()
+        target = request.data.get("status")
+        allowed = {"requested": {"approved", "rejected"}, "approved": {"received", "rejected"}}
+        if target not in allowed.get(item.status, set()):
+            raise ValidationError({"status": "Invalid return transition."})
+        item.status = target
+        item.staff_note = str(request.data.get("staff_note", ""))[:1000]
+        item.save(update_fields=["status", "staff_note", "updated_at"])
+        if target == "received" and item.order.status == Order.Status.DELIVERED:
+            item.order.status = Order.Status.RETURNED
+            item.order.save(update_fields=["status", "updated_at"])
+        return Response(self.get_serializer(item).data)
+
+    @action(detail=True, methods=["post"])
+    @transaction.atomic
+    def refund(self, request, pk=None):
+        item = ReturnRequest.objects.select_related("order").select_for_update().get(pk=pk)
+        if item.status != ReturnRequest.Status.RECEIVED or item.refund_status:
+            raise ValidationError({"status": "Receive the return before recording a refund."})
+        order = item.order
+        if order.payment_method == Order.PaymentMethod.COD:
+            reference = str(request.data.get("manual_reference", "")).strip()
+            if not reference:
+                raise ValidationError({"manual_reference": "Record the manual COD refund reference."})
+            item.refund_status = "processed"
+            item.staff_note = f"Manual refund: {reference}"
+            item.status = ReturnRequest.Status.REFUNDED
+            order.payment_status = Order.PaymentStatus.REFUNDED
+            order.status = Order.Status.REFUNDED
+            order.save(update_fields=["payment_status", "status", "updated_at"])
+            queue_notification(order, "refund_processed")
+        else:
+            if not order.razorpay_payment_id:
+                raise ValidationError({"payment": "No captured Razorpay payment is recorded."})
+            result = refund_razorpay_payment(order.razorpay_payment_id, order.total_paise, f"return-{item.id}")
+            item.razorpay_refund_id = result["id"]
+            item.refund_status = result.get("status") or "pending"
+            if item.refund_status == "processed":
+                item.status = ReturnRequest.Status.REFUNDED
+                order.payment_status = Order.PaymentStatus.REFUNDED
+                order.status = Order.Status.REFUNDED
+                order.save(update_fields=["payment_status", "status", "updated_at"])
+                queue_notification(order, "refund_processed")
+        item.save()
+        return Response(self.get_serializer(item).data)
+
+
+# The store settings row also holds the delivery rates, so the two are granted
+# separately: editing rates does not imply editing checkout rules or policies.
+@api_view(["GET"])
+@permission_classes([IsAdminUser])
+@require_permission("staff.manage")
+def staff_permission_catalogue(request):
+    """Everything that can be granted, and the roles that fill it in."""
+    return Response({
+        "groups": [
+            {"key": key, "label": label,
+             "permissions": [{"code": code, "label": name, "help": help_text} for code, name, help_text in items]}
+            for key, label, items in CATALOGUE
+        ],
+        "roles": [{"key": key, "label": label, "description": description, "permissions": perms}
+                  for key, (label, description, perms) in ROLES.items()],
+    })
+
+
+@api_view(["GET"])
+@permission_classes([IsAdminUser])
+@require_permission("staff.manage")
+def staff_members(request):
+    """Staff accounts and what each may do."""
+    people = get_user_model().objects.filter(is_staff=True).select_related("staff_profile").order_by("username")
+    return Response([_staff_row(person) for person in people])
+
+
+@api_view(["PATCH"])
+@permission_classes([IsAdminUser])
+@require_permission("staff.manage")
+def staff_member_detail(request, user_id):
+    person = get_object_or_404(get_user_model(), pk=user_id, is_staff=True)
+    if person.is_superuser:
+        raise ValidationError({"permissions": "The store owner always keeps every permission."})
+    if person == request.user:
+        raise ValidationError({"permissions": "You cannot change your own permissions."})
+
+    role = str(request.data.get("role", "")).strip() or "custom"
+    if role not in ROLES:
+        raise ValidationError({"role": "Unknown role."})
+    granted = request.data.get("permissions")
+    if granted is None:
+        granted = ROLES[role][2]
+    if not isinstance(granted, list):
+        raise ValidationError({"permissions": "Send a list of permission codes."})
+    unknown = [code for code in granted if code not in ALL_PERMISSIONS]
+    if unknown:
+        raise ValidationError({"permissions": f"Unknown permissions: {', '.join(unknown)}."})
+
+    profile, _ = StaffProfile.objects.get_or_create(user=person)
+    profile.role = role
+    # Store the effective set: ticking a box for one person never changes another
+    # who happens to share their role.
+    profile.permissions = [code for code in ALL_PERMISSIONS if code in set(granted)]
+    profile.save()
+    return Response(_staff_row(person))
+
+
+def _staff_row(person):
+    profile = getattr(person, "staff_profile", None)
+    return {
+        "id": person.id,
+        "username": person.get_username(),
+        "email": person.email,
+        "is_owner": person.is_superuser,
+        "role": "owner" if person.is_superuser else (profile.role if profile else "custom"),
+        "permissions": sorted(permissions_for_user(person)),
+        "last_login": person.last_login,
+    }
+
+
+SHIPPING_SETTING_FIELDS = {"home_state", "home_state_shipping_fee_paise",
+                           "standard_shipping_fee_paise", "free_shipping_threshold_paise"}
+
+
+@api_view(["GET", "PATCH"])
+@permission_classes([IsAdminUser])
+def staff_settings(request):
+    allowed = permissions_for_user(request.user)
+    if not ({"settings.manage", "shipping.rates"} & allowed):
+        raise PermissionDenied("Your account does not have permission for this.")
+    settings = StoreSettings.current()
+    if request.method == "PATCH":
+        changed = set(request.data.keys())
+        needed = "shipping.rates" if changed and changed <= SHIPPING_SETTING_FIELDS else "settings.manage"
+        if needed not in allowed:
+            raise PermissionDenied("Your account does not have permission to change these settings.")
+        serializer = AdminSettingsSerializer(settings, data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+    return Response(AdminSettingsSerializer(settings).data)
+
+
+@api_view(["GET"])
+@permission_classes([IsAdminUser])
+@require_permission("reports.view")
+def staff_dashboard(request):
+    try:
+        days = int(request.query_params.get("days", "30"))
+    except ValueError:
+        raise ValidationError({"days": "Choose 7, 30 or 90 days."})
+    if days not in {7, 30, 90}:
+        raise ValidationError({"days": "Choose 7, 30 or 90 days."})
+    today = timezone.localdate()
+    start_date = today - timedelta(days=days - 1)
+    start = timezone.make_aware(datetime.combine(start_date, time.min))
+    previous_start = start - timedelta(days=days)
+    paid = Order.objects.filter(payment_status=Order.PaymentStatus.PAID).exclude(status__in=[Order.Status.CANCELLED, Order.Status.REFUNDED])
+    period_paid = paid.filter(paid_at__gte=start)
+    orders_in_period = Order.objects.filter(created_at__gte=start)
+    total_sales = period_paid.aggregate(total=Sum("total_paise"))["total"] or 0
+    previous_sales = paid.filter(paid_at__gte=previous_start, paid_at__lt=start).aggregate(total=Sum("total_paise"))["total"] or 0
+    buckets = {row["day"].isoformat(): row for row in period_paid.annotate(day=TruncDate("paid_at")).values("day").annotate(total_paise=Sum("total_paise"), orders=Count("id"))}
+    revenue = [{"day": (start_date + timedelta(days=index)).isoformat(),
+                "total_paise": buckets.get((start_date + timedelta(days=index)).isoformat(), {}).get("total_paise", 0),
+                "orders": buckets.get((start_date + timedelta(days=index)).isoformat(), {}).get("orders", 0)} for index in range(days)]
+    # Daily series behind the Orders, Customers and Products cards. Orders and
+    # customers are counted when the order was placed, matching their headline
+    # figures; customers are distinct mobile numbers, so one guest ordering twice
+    # in a day counts once.
+    placed_buckets = {
+        row["day"].isoformat(): row
+        for row in orders_in_period.annotate(day=TruncDate("created_at")).values("day").annotate(
+            orders=Count("id"), customers=Count("mobile", distinct=True)
+        )
+    }
+    product_buckets = {
+        row["day"].isoformat(): row["products"]
+        for row in Product.objects.filter(created_at__gte=start).annotate(day=TruncDate("created_at")).values("day").annotate(products=Count("id"))
+    }
+    activity = []
+    for index in range(days):
+        key = (start_date + timedelta(days=index)).isoformat()
+        bucket = placed_buckets.get(key, {})
+        activity.append({
+            "day": key,
+            "orders": bucket.get("orders", 0),
+            "customers": bucket.get("customers", 0),
+            "products": product_buckets.get(key, 0),
+        })
+    top = list(OrderItem.objects.filter(order__in=period_paid).values("sku", "name").annotate(quantity=Sum("quantity"), sales_paise=Sum("line_total_paise")).order_by("-quantity", "sku")[:5])
+    summary = {row["status"]: row["count"] for row in orders_in_period.values("status").annotate(count=Count("id"))}
+    return Response({
+        "period": {"days": days, "start": start_date.isoformat(), "end": today.isoformat()},
+        "total_sales_paise": total_sales,
+        "previous_sales_paise": previous_sales,
+        "total_orders": orders_in_period.count(),
+        "total_customers": orders_in_period.values("mobile").distinct().count(),
+        "total_products": Product.objects.count(),
+        "orders_to_fulfil": Order.objects.filter(status__in=[Order.Status.PLACED, Order.Status.CONFIRMED, Order.Status.PROCESSING, Order.Status.PACKED]).count(),
+        "awaiting_shipment": Order.objects.filter(status=Order.Status.PACKED).count(),
+        "payment_issues": Order.objects.filter(payment_status=Order.PaymentStatus.FAILED).count(),
+        "draft_products": Product.objects.filter(status=Product.Status.DRAFT).count(),
+        "products_active": Product.objects.filter(status=Product.Status.ACTIVE).count(),
+        "low_stock_variants": Variant.objects.filter(is_active=True, stock_on_hand__gt=0, stock_on_hand__lte=5).count(),
+        "cod_due_paise": Order.objects.filter(payment_status=Order.PaymentStatus.COD_DUE).exclude(status=Order.Status.CANCELLED).aggregate(total=Sum("total_paise"))["total"] or 0,
+        "out_of_stock_variants": Variant.objects.filter(is_active=True, stock_on_hand=0).count(),
+        "revenue_chart": revenue,
+        "activity_chart": activity,
+        "top_selling_products": top,
+        "order_status_summary": summary,
+    })
+
+
+@api_view(["GET"])
+@permission_classes([IsAdminUser])
+@require_permission("orders.capture_payment")
+def staff_payment_summary(request):
+    orders = Order.objects.all()
+    breakdown = {}
+    for value, title in Order.PaymentStatus.choices:
+        queryset = orders.filter(payment_status=value)
+        breakdown[value] = {
+            "label": title,
+            "count": queryset.count(),
+            "total_paise": queryset.aggregate(total=Sum("total_paise"))["total"] or 0,
+        }
+    key_id = os.getenv("RAZORPAY_KEY_ID", "").strip()
+    key_secret = os.getenv("RAZORPAY_KEY_SECRET", "").strip()
+    webhook_secret = os.getenv("RAZORPAY_WEBHOOK_SECRET", "").strip()
+    if key_id.startswith("rzp_live_"):
+        mode = "live"
+    elif key_id.startswith("rzp_test_"):
+        mode = "test"
+    else:
+        mode = "not_configured"
+    masked_key = f"{key_id[:9]}••••{key_id[-4:]}" if len(key_id) > 13 else ""
+    return Response({
+        "breakdown": breakdown,
+        "total_orders": orders.count(),
+        "razorpay": {
+            "configured": bool(key_id and key_secret),
+            "mode": mode,
+            "masked_key_id": masked_key,
+            "webhook_configured": bool(webhook_secret),
+        },
+    })
+
+
+@api_view(["GET"])
+@permission_classes([IsAdminUser])
+@require_permission("shipping.book")
+def staff_shipping(request):
+    orders = Order.objects.prefetch_related("items")
+    eligible_payment = Q(payment_method=Order.PaymentMethod.COD) | Q(payment_status=Order.PaymentStatus.PAID)
+    ready = orders.filter(status__in=[Order.Status.CONFIRMED, Order.Status.PROCESSING, Order.Status.PACKED], icarry_shipment_id="").filter(eligible_payment)
+    booked = orders.exclude(icarry_shipment_id="").filter(status__in=[Order.Status.CONFIRMED, Order.Status.PROCESSING, Order.Status.PACKED])
+    in_transit = orders.filter(status=Order.Status.SHIPPED)
+    delivered = orders.filter(status=Order.Status.DELIVERED)
+    attention = orders.filter(Q(status=Order.Status.SHIPPED, tracking_number="") | Q(icarry_shipment_id__gt="", tracking_number=""))
+    queues = {"ready": ready, "booked": booked, "in_transit": in_transit, "delivered": delivered, "attention": attention}
+    queue = request.query_params.get("queue", "ready")
+    if queue == "all":
+        selected = orders.filter(status__in=[Order.Status.CONFIRMED, Order.Status.PROCESSING, Order.Status.PACKED, Order.Status.SHIPPED, Order.Status.DELIVERED])
+    elif queue in queues:
+        selected = queues[queue]
+    else:
+        raise ValidationError({"queue": "Choose all, ready, booked, in_transit, delivered or attention."})
+    term = request.query_params.get("search", "").strip()
+    if term:
+        selected = selected.filter(Q(number__icontains=term) | Q(guest_name__icontains=term) | Q(mobile__icontains=term) | Q(pincode__icontains=term) | Q(tracking_number__icontains=term))
+    username = os.getenv("ICARRY_USERNAME", "").strip()
+    api_key = os.getenv("ICARRY_API_KEY", "").strip()
+    pickup = os.getenv("ICARRY_PICKUP_ADDRESS_ID", "").strip()
+    callback = os.getenv("ICARRY_CALLBACK_TOKEN", "").strip()
+    return Response({
+        "summary": {name: queryset.count() for name, queryset in queues.items()},
+        "provider": {"configured": bool(username and api_key and pickup), "pickup_configured": bool(pickup), "callback_configured": bool(callback)},
+        "results": AdminOrderSerializer(selected[:100], many=True).data,
+    })
+
+
+@api_view(["GET"])
+@permission_classes([IsAdminUser])
+@require_permission("orders.refund")
+def staff_return_summary(request):
+    rows = ReturnRequest.objects.select_related("order")
+    breakdown = {value: {"label": title, "count": rows.filter(status=value).count(),
+                         "total_paise": rows.filter(status=value).aggregate(total=Sum("order__total_paise"))["total"] or 0}
+                 for value, title in ReturnRequest.Status.choices}
+    return Response({"breakdown": breakdown,
+                     "pending_refunds": rows.filter(status=ReturnRequest.Status.RECEIVED).count(),
+                     "provider_pending": rows.exclude(refund_status="").exclude(refund_status="processed").count()})
+
+
+@api_view(["GET"])
+@permission_classes([IsAdminUser])
+@require_permission("customers.view")
+def staff_customers(request):
+    orders = Order.objects.all()
+    term = request.query_params.get("search", "").strip()
+    if term:
+        orders = orders.filter(Q(mobile__icontains=term) | Q(guest_name__icontains=term) | Q(number__icontains=term))
+    customers = orders.values("mobile").annotate(
+        total_orders=Count("id"), first_order_at=Min("created_at"), last_order_at=Max("created_at"),
+        collected_paise=Sum("total_paise", filter=Q(payment_status=Order.PaymentStatus.PAID)),
+        refunded_paise=Sum("total_paise", filter=Q(payment_status=Order.PaymentStatus.REFUNDED)),
+    ).order_by("-last_order_at", "mobile")
+    result = []
+    for row in customers[:120]:
+        latest = Order.objects.filter(mobile=row["mobile"]).first()
+        result.append({**row, "name": latest.guest_name if latest else "",
+                       "masked_mobile": f"******{row['mobile'][-4:]}",
+                       "collected_paise": row["collected_paise"] or 0,
+                       "refunded_paise": row["refunded_paise"] or 0})
+    return Response(result)
+
+
+@api_view(["GET"])
+@permission_classes([IsAdminUser])
+@require_permission("customers.view")
+def staff_customer_detail(request, mobile):
+    orders = Order.objects.filter(mobile=mobile).prefetch_related("items")
+    if not orders.exists():
+        return Response({"detail": "Customer was not found."}, status=status.HTTP_404_NOT_FOUND)
+    latest = orders.first()
+    addresses, seen = [], set()
+    for order in orders:
+        key = (order.street_address, order.city, order.state, order.pincode)
+        if key not in seen:
+            seen.add(key)
+            addresses.append({"street_address": order.street_address, "city": order.city, "state": order.state, "pincode": order.pincode})
+    collected = orders.filter(payment_status=Order.PaymentStatus.PAID).aggregate(total=Sum("total_paise"))["total"] or 0
+    refunded = orders.filter(payment_status=Order.PaymentStatus.REFUNDED).aggregate(total=Sum("total_paise"))["total"] or 0
+    return Response({"name": latest.guest_name, "mobile": mobile, "total_orders": orders.count(),
+                     "collected_paise": collected, "refunded_paise": refunded,
+                     "first_order_at": orders.last().created_at, "last_order_at": latest.created_at,
+                     "addresses": addresses,
+                     "orders": [{"id": order.id, "number": order.number, "created_at": order.created_at,
+                                 "status": order.status, "payment_method": order.payment_method,
+                                 "payment_status": order.payment_status, "total_paise": order.total_paise,
+                                 "city": order.city, "pincode": order.pincode,
+                                 "items": [{"name": item.name, "option": item.option_label, "quantity": item.quantity} for item in order.items.all()]}
+                                for order in orders]})
+
+
+@api_view(["GET"])
+@permission_classes([IsAdminUser])
+@require_permission("inventory.adjust")
+def staff_stock_history(request):
+    queryset = StockMovement.objects.select_related("variant", "actor", "order")
+    if variant_id := request.query_params.get("variant"):
+        queryset = queryset.filter(variant_id=variant_id)
+    return Response([{"id": m.id, "created_at": m.created_at, "sku": m.variant.sku,
+                      "delta": m.delta, "reason": m.reason, "note": m.note,
+                      "order": m.order.number if m.order else None,
+                      "actor": m.actor.get_username() if m.actor else None}
+                   for m in queryset[:200]])
+
+
+@api_view(["GET"])
+@permission_classes([IsAdminUser])
+@require_permission("products.view")
+def staff_inventory_summary(request):
+    active = Variant.objects.filter(is_active=True)
+    return Response({
+        "active_skus": active.count(),
+        "units_on_hand": active.aggregate(total=Sum("stock_on_hand"))["total"] or 0,
+        "low_stock": active.filter(stock_on_hand__gt=0, stock_on_hand__lte=5).count(),
+        "out_of_stock": active.filter(stock_on_hand=0).count(),
+    })

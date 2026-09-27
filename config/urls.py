@@ -1,0 +1,58 @@
+from django.conf import settings
+from django.conf.urls.static import static
+from django.contrib import admin
+from django.urls import include, path
+from rest_framework.routers import DefaultRouter
+
+from store import views
+from store import staff_auth
+
+router = DefaultRouter()
+router.register("products", views.StaffProductViewSet, basename="staff-products")
+router.register("variants", views.StaffVariantViewSet, basename="staff-variants")
+router.register("collections", views.StaffCollectionViewSet, basename="staff-collections")
+router.register("orders", views.StaffOrderViewSet, basename="staff-orders")
+router.register("returns", views.StaffReturnViewSet, basename="staff-returns")
+router.register("categories", views.StaffCategoryViewSet, basename="staff-categories")
+router.register("coupons", views.StaffCouponViewSet, basename="staff-coupons")
+router.register("banners", views.StaffBannerViewSet, basename="staff-banners")
+
+urlpatterns = [
+    path("health/", views.health),
+    path("api/v1/staff/session/", staff_auth.session),
+    path("api/v1/staff/login/", staff_auth.sign_in),
+    path("api/v1/staff/logout/", staff_auth.sign_out),
+    path("admin/", admin.site.urls),
+    path("api/v1/products/", views.ProductList.as_view()),
+    path("api/v1/products/<slug:slug>/", views.ProductDetail.as_view()),
+    path("api/v1/collections/", views.CollectionList.as_view()),
+    path("api/v1/banners/", views.BannerList.as_view()),
+    path("api/v1/categories/", views.CategoryPageList.as_view()),
+    path("api/v1/categories/<slug:slug>/", views.CategoryPageDetail.as_view()),
+    path("api/v1/checkout/quote/", views.checkout_quote),
+    path("api/v1/orders/", views.checkout_order),
+    path("api/v1/policies/", views.store_policies),
+    path("api/v1/orders/lookup/", views.guest_order_lookup),
+    path("api/v1/payments/razorpay/verify/", views.verify_razorpay_payment),
+    path("api/v1/payments/razorpay/webhook/", views.razorpay_webhook),
+    path("api/v1/returns/request/", views.request_return),
+    path("api/v1/returns/status/", views.return_status),
+    path("api/v1/shipping/icarry/callback/", views.icarry_callback),
+    path("api/v1/notifications/whatsapp/webhook/", views.whatsapp_webhook),
+    path("api/v1/staff/dashboard/", views.staff_dashboard),
+    path("api/v1/staff/settings/", views.staff_settings),
+    path("api/v1/staff/uploads/", views.staff_upload_image),
+    path("api/v1/staff/permissions/", views.staff_permission_catalogue),
+    path("api/v1/staff/members/", views.staff_members),
+    path("api/v1/staff/members/<int:user_id>/", views.staff_member_detail),
+    path("api/v1/staff/customers/", views.staff_customers),
+    path("api/v1/staff/customers/<str:mobile>/", views.staff_customer_detail),
+    path("api/v1/staff/stock-history/", views.staff_stock_history),
+    path("api/v1/staff/inventory-summary/", views.staff_inventory_summary),
+    path("api/v1/staff/payment-summary/", views.staff_payment_summary),
+    path("api/v1/staff/shipping/", views.staff_shipping),
+    path("api/v1/staff/return-summary/", views.staff_return_summary),
+    path("api/v1/staff/", include(router.urls)),
+]
+if settings.DEBUG:
+    urlpatterns += static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)
