@@ -114,6 +114,10 @@ MEDIA_URL = "media/"
 # filesystem on every release, so in production this points at a mounted disk
 # or a shared volume; locally it stays beside the code.
 MEDIA_ROOT = Path(os.getenv("DJANGO_MEDIA_ROOT", BASE_DIR / "media"))
+# Whether this process serves uploaded files itself. Off by default, because a
+# real deployment puts a CDN or object store in front of them; on for a small
+# host where nothing else would serve them at all.
+SERVE_MEDIA = flag("DJANGO_SERVE_MEDIA")
 STORAGES = {
     "default": {"BACKEND": "django.core.files.storage.FileSystemStorage"},
     # Hashes each file's name and serves it compressed, so browsers can cache

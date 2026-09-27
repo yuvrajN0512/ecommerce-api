@@ -42,6 +42,8 @@ USER appuser
 
 EXPOSE 8000
 
+# seed_demo fills an empty database with the catalogue and does nothing once
+# products exist, so a redeploy never overwrites what staff changed.
 # Two workers suit a small instance; raise WEB_CONCURRENCY as the box grows.
 # The timeout allows for slow upstreams such as Razorpay and the WhatsApp API.
-CMD ["sh", "-c", "python manage.py migrate --noinput && exec gunicorn config.wsgi:application --bind 0.0.0.0:${PORT:-8000} --workers ${WEB_CONCURRENCY:-2} --timeout 60 --access-logfile - --error-logfile -"]
+CMD ["sh", "-c", "python manage.py migrate --noinput && python manage.py seed_demo && exec gunicorn config.wsgi:application --bind 0.0.0.0:${PORT:-8000} --workers ${WEB_CONCURRENCY:-2} --timeout 60 --access-logfile - --error-logfile -"]

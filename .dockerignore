@@ -10,7 +10,13 @@ venv/
 __pycache__/
 *.py[cod]
 staticfiles/
-media/
+# Staff uploads stay out, but the ten section banners are committed artwork
+# and ship with the image so the storefront looks right on a host with no
+# persistent disk attached.
+media/*
+!media/banners/
+media/banners/*
+!media/banners/section-*.jpg
 .git/
 .gitignore
 *.log

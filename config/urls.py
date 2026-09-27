@@ -1,7 +1,8 @@
 from django.conf import settings
 from django.conf.urls.static import static
+from django.views.static import serve
 from django.contrib import admin
-from django.urls import include, path
+from django.urls import re_path, include, path
 from rest_framework.routers import DefaultRouter
 
 from store import views
@@ -54,5 +55,20 @@ urlpatterns = [
     path("api/v1/staff/return-summary/", views.staff_return_summary),
     path("api/v1/staff/", include(router.urls)),
 ]
+# Django stops serving uploaded files once DEBUG is off, which is right when a
+# CDN or object store sits in front of them. On a small deployment there is no
+# such thing, and without this every banner and product photograph 404s.
+#
+# `static()` cannot do it: that helper returns nothing at all when DEBUG is
+# false, so the flag would look set and change nothing. The serve view has to
+# be wired up directly.
 if settings.DEBUG:
     urlpatterns += static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)
+elif settings.SERVE_MEDIA:
+    urlpatterns += [
+        re_path(
+            r"^%s(?P<path>.*)$" % settings.MEDIA_URL.lstrip("/"),
+            serve,
+            {"document_root": settings.MEDIA_ROOT},
+        )
+    ]
