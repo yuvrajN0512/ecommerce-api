@@ -17,6 +17,25 @@ def csv(name: str, default: str = "") -> list[str]:
     return [part.strip() for part in os.getenv(name, default).split(",") if part.strip()]
 
 
+def origins(name: str, default: str = "") -> list[str]:
+    """Trusted origins, with a scheme supplied when one is missing.
+
+    Django 4 onwards refuses to start if an entry here has no scheme, and a
+    host is exactly what a platform hands you: Render's `host` property is
+    `example.onrender.com`. Rather than fail the deploy over a missing
+    `https://`, add it — and use `http://` for a local address, where that is
+    what a development server actually serves.
+    """
+    out = []
+    for value in csv(name, default):
+        if "://" in value:
+            out.append(value)
+            continue
+        local = value.split(":")[0] in {"localhost", "127.0.0.1", "0.0.0.0", "[::1]"}
+        out.append(f"{'http' if local else 'https'}://{value}")
+    return out
+
+
 DEBUG = flag("DJANGO_DEBUG")
 SECRET_KEY = os.getenv("DJANGO_SECRET_KEY", "")
 if not SECRET_KEY:
@@ -26,8 +45,8 @@ if not SECRET_KEY:
         raise RuntimeError("DJANGO_SECRET_KEY is required when DJANGO_DEBUG is false")
 
 ALLOWED_HOSTS = csv("DJANGO_ALLOWED_HOSTS", "127.0.0.1,localhost")
-CSRF_TRUSTED_ORIGINS = csv("DJANGO_CSRF_TRUSTED_ORIGINS", "http://localhost:4173,http://127.0.0.1:4173,http://localhost:4180,http://127.0.0.1:4180,http://localhost:4182,http://127.0.0.1:4182,http://localhost:5173,http://127.0.0.1:5173")
-CORS_ALLOWED_ORIGINS = csv("DJANGO_CORS_ALLOWED_ORIGINS", "http://localhost:4173,http://127.0.0.1:4173,http://localhost:4180,http://127.0.0.1:4180,http://localhost:4182,http://127.0.0.1:4182,http://localhost:5173,http://127.0.0.1:5173")
+CSRF_TRUSTED_ORIGINS = origins("DJANGO_CSRF_TRUSTED_ORIGINS", "http://localhost:4173,http://127.0.0.1:4173,http://localhost:4180,http://127.0.0.1:4180,http://localhost:4182,http://127.0.0.1:4182,http://localhost:5173,http://127.0.0.1:5173")
+CORS_ALLOWED_ORIGINS = origins("DJANGO_CORS_ALLOWED_ORIGINS", "http://localhost:4173,http://127.0.0.1:4173,http://localhost:4180,http://127.0.0.1:4180,http://localhost:4182,http://127.0.0.1:4182,http://localhost:5173,http://127.0.0.1:5173")
 CORS_ALLOW_CREDENTIALS = True
 
 INSTALLED_APPS = [
