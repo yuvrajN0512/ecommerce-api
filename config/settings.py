@@ -118,6 +118,22 @@ MEDIA_ROOT = Path(os.getenv("DJANGO_MEDIA_ROOT", BASE_DIR / "media"))
 # real deployment puts a CDN or object store in front of them; on for a small
 # host where nothing else would serve them at all.
 SERVE_MEDIA = flag("DJANGO_SERVE_MEDIA")
+
+# The built storefront, served by this process when it is present.
+#
+# The staff dashboard is a route inside that same bundle and signs in with a
+# Django session cookie set to SameSite=Lax. A browser will not attach a Lax
+# cookie to a cross-site request, so hosting the frontend on a second domain
+# would let the login appear to succeed and then refuse every request after
+# it. Serving both from here keeps the cookie first-party and removes the
+# need for any CORS configuration at all.
+FRONTEND_DIST = Path(os.getenv("DJANGO_FRONTEND_DIST", BASE_DIR.parent / "frontend" / "dist" / "client"))
+SERVE_FRONTEND = (FRONTEND_DIST / "index.html").exists()
+if SERVE_FRONTEND:
+    # WhiteNoise serves the hashed asset files at the root of the domain; the
+    # catch-all in urls.py handles the routes the browser resolves itself.
+    WHITENOISE_ROOT = FRONTEND_DIST
+    WHITENOISE_INDEX_FILE = True
 STORAGES = {
     "default": {"BACKEND": "django.core.files.storage.FileSystemStorage"},
     # Hashes each file's name and serves it compressed, so browsers can cache

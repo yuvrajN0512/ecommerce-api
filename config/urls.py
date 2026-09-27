@@ -1,5 +1,6 @@
 from django.conf import settings
 from django.conf.urls.static import static
+from django.http import FileResponse
 from django.views.static import serve
 from django.contrib import admin
 from django.urls import re_path, include, path
@@ -71,4 +72,18 @@ elif settings.SERVE_MEDIA:
             serve,
             {"document_root": settings.MEDIA_ROOT},
         )
+    ]
+
+
+# The storefront's own routes. /shop, /product/... and /staff are resolved in
+# the browser, so anything not claimed above has to return the app's shell or a
+# refresh on those pages gives a 404. API, admin, static and media are excluded
+# by the pattern so a genuine miss there still reports as one.
+if settings.SERVE_FRONTEND:
+
+    def frontend_shell(request, *args, **kwargs):
+        return FileResponse(open(settings.FRONTEND_DIST / "index.html", "rb"))
+
+    urlpatterns += [
+        re_path(r"^(?!api/|admin/|static/|media/).*$", frontend_shell),
     ]
