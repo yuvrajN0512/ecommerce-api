@@ -3,5 +3,12 @@
 __pycache__/
 *.py[cod]
 db.sqlite3
-media/
+# What staff upload through the admin stays out. The ten section banners are
+# the exception: they were composed for this storefront and are named for the
+# homepage slot they fill, so they are source rather than upload. Git cannot
+# re-include a file whose parent directory is excluded, hence the steps.
+media/*
+!media/banners/
+media/banners/*
+!media/banners/section-*.jpg
 staticfiles/
