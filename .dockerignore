@@ -1,0 +1,17 @@
+# Nothing here belongs in the image: secrets, customer data, the local virtual
+# environment, and files that are regenerated during the build.
+.env
+.env.*
+!.env.example
+*.sqlite3
+*.sqlite3-journal
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+staticfiles/
+media/
+.git/
+.gitignore
+*.log
+*.md

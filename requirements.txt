@@ -4,3 +4,7 @@ psycopg[binary]==3.3.6
 django-cors-headers==4.9.0
 python-dotenv==1.2.3
 Pillow==12.3.0
+whitenoise==6.11.0
+# gunicorn is the production server and is Linux-only; it is skipped on a
+# Windows development machine so `pip install -r requirements.txt` still works.
+gunicorn==23.0.0; sys_platform != "win32"
