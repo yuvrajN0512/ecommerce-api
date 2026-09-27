@@ -58,6 +58,21 @@ if RENDER_EXTERNAL_HOSTNAME:
 CORS_ALLOWED_ORIGINS = origins("DJANGO_CORS_ALLOWED_ORIGINS", "http://localhost:4173,http://127.0.0.1:4173,http://localhost:4180,http://127.0.0.1:4180,http://localhost:4182,http://127.0.0.1:4182,http://localhost:5173,http://127.0.0.1:5173")
 CORS_ALLOW_CREDENTIALS = True
 
+# Render names a service twice: the public hostname a browser uses, and an
+# internal one its own health checks come in on. A check arriving on the
+# internal name would otherwise be refused as a bad Host header, the service
+# would never be marked healthy, and the deploy would fail with nothing in the
+# log but a 400. These are set by the platform; on any other host they are
+# simply absent and nothing changes.
+for _render_host in (os.getenv("RENDER_EXTERNAL_HOSTNAME", ""), os.getenv("RENDER_SERVICE_NAME", "")):
+    _render_host = _render_host.strip()
+    if _render_host and _render_host not in ALLOWED_HOSTS:
+        ALLOWED_HOSTS.append(_render_host)
+
+_render_url = os.getenv("RENDER_EXTERNAL_URL", "").strip()
+if _render_url and _render_url not in CSRF_TRUSTED_ORIGINS:
+    CSRF_TRUSTED_ORIGINS.append(_render_url)
+
 INSTALLED_APPS = [
     "django.contrib.admin",
     "django.contrib.auth",
