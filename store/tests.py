@@ -86,6 +86,16 @@ class StoreAPITests(TestCase):
         changed = {**self.payload, "name": "Other"}
         self.assertEqual(self.client.post("/api/v1/orders/", changed, format="json", HTTP_IDEMPOTENCY_KEY=key).status_code, 409)
 
+    def test_checkout_with_category_preserves_stock_locking(self):
+        self.product.category_ref = Category.objects.create(name="Shirts", slug="shirts")
+        self.product.save(update_fields=["category_ref"])
+        response = self.client.post("/api/v1/orders/", self.payload, format="json",
+                                    HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()))
+        self.assertEqual(response.status_code, 201, response.data)
+        self.variant.refresh_from_db()
+        self.assertEqual(self.variant.stock_on_hand, 1)
+        self.assertEqual(Order.objects.count(), 1)
+
     def test_cod_order_does_not_require_delivery_zone(self):
         payload = {**self.payload, "pincode": "110001", "city": "Delhi", "state": "Delhi"}
         response = self.client.post("/api/v1/orders/", payload, format="json", HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()))

@@ -31,7 +31,10 @@ def _lines(data, lock=False):
         requested[key] = requested.get(key, 0) + item["quantity"]
         if requested[key] > 10:
             raise ValidationError({"items": "Maximum 10 units per product and option."})
-    queryset = Variant.objects.select_related("product", "product__category_ref").filter(
+    # Fetch the optional category separately: PostgreSQL cannot FOR UPDATE
+    # the nullable side of an outer join. Variant/product locks still protect
+    # stock and product state while the order is created.
+    queryset = Variant.objects.select_related("product").prefetch_related("product__category_ref").filter(
         product__slug__in={slug for slug, _ in requested},
         product__status=Product.Status.ACTIVE,
         is_active=True,
