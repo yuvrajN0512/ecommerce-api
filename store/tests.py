@@ -25,6 +25,23 @@ from .integrations import book_icarry_shipment
 
 
 class StoreAPITests(TestCase):
+    def test_preorder_badge_is_editable_without_bypassing_stock(self):
+        owner = get_user_model().objects.create_superuser("badge-owner", password="test-only-password")
+        self.client.force_authenticate(owner)
+        response = self.client.patch(f"/api/v1/staff/products/{self.product.id}/",
+                                     {"is_preorder": True}, format="json")
+        self.assertEqual(response.status_code, 200, response.data)
+        self.client.force_authenticate(None)
+        self.variant.stock_on_hand = 0
+        self.variant.save(update_fields=["stock_on_hand"])
+        public = self.client.get("/api/v1/products/").data["results"][0]
+        self.assertTrue(public["is_preorder"])
+        self.assertFalse(public["in_stock"])
+        order = self.client.post("/api/v1/orders/", self.payload, format="json",
+                                 HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()))
+        self.assertEqual(order.status_code, 409)
+        self.assertEqual(Order.objects.count(), 0)
+
     def setUp(self):
         self.client = APIClient()
         self.product = Product.objects.create(slug="linen-shirt", name="Linen Shirt", category="Shirts", brand="Yuvii", status="active")

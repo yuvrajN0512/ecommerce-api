@@ -19,7 +19,7 @@ class PublicProductSerializer(serializers.ModelSerializer):
         model = Product
         fields = ["id", "name", "category", "brand", "price", "compare_at", "image", "gallery",
                   "options", "option_one_name", "option_two_name",
-                  "in_stock", "featured", "tags", "description", "video_url"]
+                  "in_stock", "is_preorder", "featured", "tags", "description", "video_url"]
 
     def get_price(self, product):
         prices = [v.price_paise for v in product.variants.all() if v.is_active]
@@ -192,7 +192,7 @@ class AdminProductSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Product
-        fields = ["id", "slug", "name", "category", "category_ref", "description", "brand", "tags", "seo_title", "seo_description", "color", "color_hex", "image", "image_url", "gallery_urls", "video_url", "option_one_name", "option_two_name", "status", "featured", "variants", "created_at", "updated_at"]
+        fields = ["id", "slug", "name", "category", "category_ref", "description", "brand", "tags", "seo_title", "seo_description", "color", "color_hex", "image", "image_url", "gallery_urls", "video_url", "option_one_name", "option_two_name", "status", "featured", "is_preorder", "variants", "created_at", "updated_at"]
         read_only_fields = ["created_at", "updated_at"]
 
 
