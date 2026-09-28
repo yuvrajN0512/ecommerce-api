@@ -18,7 +18,8 @@ class PublicProductSerializer(serializers.ModelSerializer):
     class Meta:
         model = Product
         fields = ["id", "name", "category", "brand", "price", "compare_at", "image", "gallery",
-                  "options", "in_stock", "featured", "tags", "description", "video_url"]
+                  "options", "option_one_name", "option_two_name",
+                  "in_stock", "featured", "tags", "description", "video_url"]
 
     def get_price(self, product):
         prices = [v.price_paise for v in product.variants.all() if v.is_active]
@@ -44,10 +45,23 @@ class PublicProductSerializer(serializers.ModelSerializer):
         return any(v.is_active and v.stock_on_hand > 0 for v in product.variants.all())
 
     def get_options(self, product):
-        """Every buyable choice, with its own price and availability."""
+        """Every buyable choice, with its own price and availability.
+
+        The id is the SKU, which is unique per variant. It used to be
+        `option_one or sku`, which was safe only while every product had a
+        single unlabelled variant: once one product carries a size and a
+        colour, several variants share an option_one and the id stops
+        identifying a row. Every id published so far was already a SKU, so
+        nothing a customer is holding in their bag changes meaning.
+        """
         return [{
-            "id": v.option_one or v.sku,
+            "id": v.sku,
             "label": v.option_label or product.name,
+            "option_one": v.option_one,
+            "option_two": v.option_two,
+            "color_hex": v.color_hex,
+            "image": v.image_url,
+            "gallery": v.gallery_urls or [],
             "price": v.price_paise / 100,
             "in_stock": v.stock_on_hand > 0,
             "sku": v.sku,
@@ -168,7 +182,7 @@ class AdminVariantSerializer(serializers.ModelSerializer):
     category = serializers.CharField(source="product.category", read_only=True)
     class Meta:
         model = Variant
-        fields = ["id", "product", "product_name", "product_brand", "product_image", "product_image_url", "category", "sku", "option_one", "option_two", "price_paise", "compare_at_paise", "cost_paise", "barcode", "weight_grams", "length_cm", "width_cm", "height_cm", "stock_on_hand", "is_active", "sort_order"]
+        fields = ["id", "product", "product_name", "product_brand", "product_image", "product_image_url", "category", "sku", "option_one", "option_two", "color_hex", "image_url", "gallery_urls", "price_paise", "compare_at_paise", "cost_paise", "barcode", "weight_grams", "length_cm", "width_cm", "height_cm", "stock_on_hand", "is_active", "sort_order"]
         read_only_fields = ["stock_on_hand"]
 
 

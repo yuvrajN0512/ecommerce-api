@@ -18,7 +18,7 @@ admin.site.index_title = "Store operations"
 class VariantInline(admin.TabularInline):
     model = Variant
     extra = 0
-    fields = ("sku", "option_one", "option_two", "price_paise", "stock_on_hand", "is_active")
+    fields = ("sku", "option_one", "option_two", "color_hex", "image_url", "price_paise", "stock_on_hand", "is_active")
     readonly_fields = ("stock_on_hand",)
 
 
@@ -55,7 +55,7 @@ class HomeBannerAdmin(admin.ModelAdmin):
 
 @admin.register(Variant)
 class VariantAdmin(admin.ModelAdmin):
-    list_display = ("sku", "product", "option_one", "option_two", "price_paise", "stock_on_hand", "is_active")
+    list_display = ("sku", "product", "option_one", "option_two", "color_hex", "price_paise", "stock_on_hand", "is_active")
     list_filter = ("is_active", "product__category")
     search_fields = ("sku", "product__name")
     readonly_fields = ("stock_on_hand",)

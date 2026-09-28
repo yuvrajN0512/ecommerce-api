@@ -40,12 +40,19 @@ def _lines(data, lock=False):
         queryset = queryset.select_for_update()
     # Evaluated once: re-iterating a select_for_update() queryset would lock again.
     variants = list(queryset)
-    found = {(v.product.slug, v.option_one): v for v in variants}
-    # PublicProductSerializer publishes an option's id as `option_one or sku`, so a
-    # single-variant product (option_one == "") reaches us keyed by its SKU. Register
-    # that alias too, without letting it displace a real option_one of the same name.
+    # The SKU is the authoritative key: PublicProductSerializer publishes it as the
+    # option id, and it identifies exactly one row.
+    found = {(v.product.slug, v.sku): v for v in variants}
+    # An option_one alias keeps older bags working, but only where it still names
+    # one variant. A product carrying a size and a colour has several variants
+    # sharing an option_one ("1kg" in three colours), and resolving that to
+    # whichever row happened to be last would sell the wrong one.
+    by_option_one = {}
     for v in variants:
-        found.setdefault((v.product.slug, v.sku), v)
+        by_option_one.setdefault((v.product.slug, v.option_one), []).append(v)
+    for key, rows in by_option_one.items():
+        if len(rows) == 1:
+            found.setdefault(key, rows[0])
     lines = []
     for key, quantity in sorted(requested.items()):
         variant = found.get(key)

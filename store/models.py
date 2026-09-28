@@ -110,6 +110,16 @@ class Variant(models.Model):
     # What the item costs us. Staff-only: it must never reach a public serializer.
     cost_paise = models.PositiveIntegerField(null=True, blank=True)
     barcode = models.CharField(max_length=60, blank=True)
+    # The swatch colour for this variant, when the option axis is a colour.
+    # Per variant rather than per product: one product now carries every colour.
+    color_hex = models.CharField(max_length=7, blank=True, default="")
+    # The photograph of this colourway. Blank falls back to the product's own
+    # image, so a product whose variants are not visually distinct needs none.
+    image_url = models.URLField(blank=True)
+    # Every shot of this colourway. One product now carries a whole family, so
+    # a single merged gallery would show all of them at once: the thumbnails
+    # belong to the colour on show, not to the product.
+    gallery_urls = models.JSONField(default=list, blank=True)
     weight_grams = models.PositiveIntegerField(default=0)
     length_cm = models.PositiveIntegerField(default=0)
     width_cm = models.PositiveIntegerField(default=0)
