@@ -13,7 +13,7 @@ from pathlib import Path
 from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
 
-from store.models import Category, Collection, Product, StockMovement, Variant
+from store.models import Category, Product, StockMovement, Variant
 
 SHOP = "https://3devolution.in"
 
@@ -183,21 +183,16 @@ class Command(BaseCommand):
                                              reason=StockMovement.Reason.RECEIVED, note="Imported opening stock")
 
     def build_shelves(self, source):
-        """Only shelves the shop itself publishes, such as HOT SELLING."""
-        for order, (handle, title) in enumerate([("hot-selling", "Hot selling"), ("tinkerx", "TinkerX")]):
-            handles = [raw["handle"][:140] for raw in self.collection(handle, source)]
-            members = list(Product.objects.filter(slug__in=handles)[:12])
-            if not members:
-                continue
-            collection, _ = Collection.objects.update_or_create(
-                slug=handle, defaults={"title": title, "is_active": True, "sort_order": order,
-                                       "image_url": members[0].image_url})
-            collection.products.set(members)
-            collection.product_order = [product.id for product in members]
-            collection.save(update_fields=["product_order"])
-            # The shop marks these as its featured products.
-            if handle == "hot-selling":
-                Product.objects.filter(pk__in=[p.pk for p in members]).update(featured=True)
+        """Mark what the shop itself features.
+
+        This used to also mirror the shop's HOT SELLING and TinkerX shelves into
+        Collection records. Collections were removed from the store, so only the
+        `featured` flag survives -- which is what the homepage's Hot selling row
+        actually reads.
+        """
+        handles = [raw["handle"][:140] for raw in self.collection("hot-selling", source)]
+        members = list(Product.objects.filter(slug__in=handles)[:12])
+        Product.objects.filter(pk__in=[p.pk for p in members]).update(featured=True)
 
     def clear(self):
         with transaction.atomic():
@@ -207,10 +202,7 @@ class Command(BaseCommand):
             if blocked:
                 raise CommandError(f"{blocked} stock movements belong to real orders. Clear those orders first.")
             StockMovement.objects.filter(variant__in=variants).delete()
-            for collection in Collection.objects.all():
-                collection.products.clear()
             counts = (products.count(), variants.count())
             variants.delete()
             products.delete()
-            Collection.objects.all().delete()
         self.stdout.write(self.style.SUCCESS(f"Removed {counts[0]} products and {counts[1]} variants."))

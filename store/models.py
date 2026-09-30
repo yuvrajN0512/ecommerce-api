@@ -5,7 +5,7 @@ import uuid
 from django.conf import settings
 from django.core.validators import MaxValueValidator, MinValueValidator, RegexValidator
 from django.db import models
-from django.db.models import Q
+from django.db.models import F, Q
 
 pin_validator = RegexValidator(r"^[0-9]{6}$", "Enter exactly six digits.")
 phone_validator = RegexValidator(r"^[0-9]{10}$", "Enter a 10-digit mobile number.")
@@ -67,7 +67,13 @@ class Product(models.Model):
     option_one_name = models.CharField(max_length=40, blank=True, default="Size")
     option_two_name = models.CharField(max_length=40, blank=True, default="Colour")
     status = models.CharField(max_length=10, choices=Status.choices, default=Status.DRAFT)
+    # Drives the homepage's "Hot selling" row.
     featured = models.BooleanField(default=False)
+    # Drives the homepage's "Browse our latest products" row. That shelf used to
+    # be whatever eight in-stock products happened to come first, with nothing
+    # the owner could set. With none of these ticked it still falls back to that,
+    # so the row is never empty on a store that has not chosen any.
+    show_in_latest = models.BooleanField(default=False)
     is_preorder = models.BooleanField(default=False)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -78,26 +84,6 @@ class Product(models.Model):
 
     def __str__(self):
         return self.name
-
-
-class Collection(models.Model):
-    slug = models.SlugField(unique=True)
-    title = models.CharField(max_length=160)
-    description = models.TextField(blank=True)
-    image = models.ImageField(upload_to="collections/", blank=True)
-    image_url = models.URLField(blank=True)
-    products = models.ManyToManyField(Product, related_name="collections", blank=True)
-    product_order = models.JSONField(default=list, blank=True)
-    seo_title = models.CharField(max_length=180, blank=True)
-    seo_description = models.CharField(max_length=320, blank=True)
-    is_active = models.BooleanField(default=False)
-    sort_order = models.PositiveIntegerField(default=0)
-
-    class Meta:
-        ordering = ["sort_order", "title"]
-
-    def __str__(self):
-        return self.title
 
 
 class Variant(models.Model):
@@ -125,7 +111,23 @@ class Variant(models.Model):
     length_cm = models.PositiveIntegerField(default=0)
     width_cm = models.PositiveIntegerField(default=0)
     height_cm = models.PositiveIntegerField(default=0)
+    # The four inventory states, as Shopify counts them:
+    #
+    #   on hand   = everything physically in the warehouse
+    #   committed = sold on an order that has not shipped yet (derived from
+    #               OrderItem, never stored, so it cannot drift from the orders)
+    #   unavailable = on hand but not sellable: damaged, held for quality control
+    #   available = on hand - committed - unavailable, which is what a shopper
+    #               can buy and what the storefront tests for stock
+    #
+    # `stock_on_hand` keeps its name because it is read in migrations, fixtures
+    # and the Django admin, but it now means on hand and is no longer reduced
+    # when an order is placed -- only when that order ships.
     stock_on_hand = models.PositiveIntegerField(default=0)
+    unavailable = models.PositiveIntegerField(default=0)
+    # Expected from a supplier. Nothing consumes this automatically; receiving
+    # stock against it is a staff action on the inventory screen.
+    incoming = models.PositiveIntegerField(default=0)
     is_active = models.BooleanField(default=True)
     sort_order = models.PositiveSmallIntegerField(default=0)
 
@@ -134,11 +136,42 @@ class Variant(models.Model):
         constraints = [
             models.UniqueConstraint(fields=["product", "option_one", "option_two"], name="unique_product_options"),
             models.CheckConstraint(condition=Q(price_paise__gt=0), name="variant_positive_price"),
+            # Unavailable units are a subset of what is on hand, never extra.
+            models.CheckConstraint(condition=Q(unavailable__lte=F("stock_on_hand")), name="variant_unavailable_within_on_hand"),
         ]
 
     @property
     def option_label(self):
         return " · ".join(part for part in (self.option_one, self.option_two) if part)
+
+    @property
+    def committed(self):
+        """Units sold but not yet shipped.
+
+        Derived rather than stored so it can never disagree with the orders
+        themselves. Querysets that need this for many rows should annotate with
+        `Variant.committed_subquery()` instead, which costs one query rather
+        than one per row.
+        """
+        if (annotated := getattr(self, "committed_units", None)) is not None:
+            return annotated
+        return OrderItem.objects.filter(
+            variant=self, order__status__in=Order.UNFULFILLED_STATUSES,
+        ).aggregate(total=models.Sum("quantity"))["total"] or 0
+
+    @property
+    def available(self):
+        """What a shopper can actually buy."""
+        return max(self.stock_on_hand - self.committed - self.unavailable, 0)
+
+    @staticmethod
+    def committed_subquery():
+        """Committed units per variant, for annotating a list of them."""
+        return models.Subquery(
+            OrderItem.objects.filter(variant=models.OuterRef("pk"), order__status__in=Order.UNFULFILLED_STATUSES)
+            .values("variant").annotate(total=models.Sum("quantity")).values("total"),
+            output_field=models.IntegerField(),
+        )
 
     def __str__(self):
         return f"{self.sku} · {self.option_label}" if self.option_label else self.sku
@@ -149,7 +182,9 @@ class StockMovement(models.Model):
         RECEIVED = "received", "Received"
         CORRECTION = "correction", "Correction"
         DAMAGE = "damage", "Damage"
-        ORDER = "order", "Order placed"
+        # Puts units held as unavailable back on sale, the counterpart to DAMAGE.
+        RELEASE = "release", "Released from unavailable"
+        ORDER = "order", "Order shipped"
         CANCELLATION = "cancellation", "Order cancelled"
         RETURN = "return", "Return"
 
@@ -175,6 +210,61 @@ class DeliveryZone(models.Model):
 
     def __str__(self):
         return self.pincode
+
+
+class ShippingWeightRate(models.Model):
+    """A delivery price for one weight band, as Shopify's weight-based rates work.
+
+    Consumables are the reason this exists: filament and resin are bought by the
+    kilogram, so one flat price per order either overcharges a single spool or
+    undercharges a box of ten. A category with bands is priced from them, on the
+    weight of that category's lines. A category without bands keeps the flat rate
+    it always had, so only the ranges the owner sets up change.
+
+    `category` empty makes the band a store-wide one, used by any category that
+    has no table of its own.
+
+    `max_grams` empty means "and over", which the heaviest band needs so there is
+    no weight the table cannot price. A parcel heavier than every band falls back
+    to the flat rate rather than shipping free.
+    """
+
+    category = models.ForeignKey(
+        Category, null=True, blank=True, related_name="weight_rates", on_delete=models.CASCADE,
+    )
+    min_grams = models.PositiveIntegerField(default=0)
+    max_grams = models.PositiveIntegerField(null=True, blank=True, default=None)
+    # Null means the home state has no special price for this band, so the
+    # rest-of-India price applies there too -- the same rule the flat rates and
+    # the category rates already follow.
+    home_state_fee_paise = models.PositiveIntegerField(null=True, blank=True, default=None)
+    standard_fee_paise = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        ordering = ["category_id", "min_grams", "id"]
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(max_grams__isnull=True) | Q(max_grams__gt=F("min_grams")),
+                name="weight_rate_band_not_inverted",
+            ),
+        ]
+
+    def covers(self, grams):
+        """Whether a parcel of this weight falls in the band.
+
+        The lower bound is inclusive and the upper exclusive, so neighbouring
+        bands written as 0-1000 and 1000-5000 do not both claim exactly 1000 g.
+        """
+        return grams >= self.min_grams and (self.max_grams is None or grams < self.max_grams)
+
+    def fee_paise_for_state(self, settings, state):
+        if settings.is_home_state(state) and self.home_state_fee_paise is not None:
+            return self.home_state_fee_paise
+        return self.standard_fee_paise
+
+    def __str__(self):
+        upper = f"{self.max_grams} g" if self.max_grams is not None else "and over"
+        return f"{self.category or 'All products'}: {self.min_grams} g - {upper}"
 
 
 class StaffProfile(models.Model):
@@ -275,6 +365,14 @@ class Order(models.Model):
         RETURNED = "returned", "Returned"
         REFUNDED = "refunded", "Refunded"
 
+    # Sold, but the goods have not left the warehouse: these orders hold stock as
+    # committed. Once an order ships the units leave `on hand` instead, and a
+    # cancelled order commits nothing. The single definition of "committed",
+    # used by Variant.committed and by every inventory figure.
+    UNFULFILLED_STATUSES = (
+        Status.PLACED, Status.CONFIRMED, Status.PROCESSING, Status.ON_HOLD, Status.PACKED,
+    )
+
     class PaymentMethod(models.TextChoices):
         COD = "cod", "Cash on delivery"
         ONLINE = "online", "Online"
@@ -322,6 +420,7 @@ class Order(models.Model):
     icarry_shipment_id = models.CharField(max_length=100, blank=True)
     tracking_url = models.URLField(blank=True)
     staff_note = models.TextField(blank=True)
+    archived_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -408,7 +507,6 @@ class Coupon(models.Model):
     is_active = models.BooleanField(default=True)
     products = models.ManyToManyField(Product, blank=True)
     categories = models.ManyToManyField(Category, blank=True)
-    collections = models.ManyToManyField(Collection, blank=True)
 
     class Meta:
         # The staff list is paginated, and an unordered queryset lets rows repeat on

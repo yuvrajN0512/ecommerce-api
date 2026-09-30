@@ -23,7 +23,6 @@ CATALOGUE = [
         ("products.edit", "Create and edit products", "Add products, edit details, prices and photos."),
         ("products.delete", "Archive products", "Remove products from sale."),
         ("inventory.adjust", "Adjust inventory", "Change stock on hand and record the reason."),
-        ("collections.manage", "Manage collections", "Create and publish product collections."),
         ("categories.manage", "Manage categories", "Create and organise the category tree."),
     ]),
     ("customers", "Customers", [
@@ -52,7 +51,7 @@ ROLES = {
     "owner": ("Owner", "Everything, including staff and settings.", ALL_PERMISSIONS),
     "manager": ("Manager", "Runs the store day to day, without staff or store settings.", [
         "orders.view", "orders.edit", "orders.cancel", "orders.capture_payment", "orders.refund", "orders.print",
-        "products.view", "products.edit", "inventory.adjust", "collections.manage", "categories.manage",
+        "products.view", "products.edit", "inventory.adjust", "categories.manage",
         "customers.view", "discounts.manage", "content.manage", "shipping.book", "reports.view",
     ]),
     "fulfilment": ("Fulfilment staff", "Prepares and ships orders. No money, no catalogue edits.", [

@@ -1,6 +1,6 @@
 from django.contrib import admin
 
-from .models import Category, Collection, Coupon, HomeBanner, NotificationEvent, Order, OrderItem, Product, ReturnRequest, StockMovement, StoreSettings, Variant
+from .models import Category, Coupon, HomeBanner, NotificationEvent, Order, OrderItem, Product, ReturnRequest, StockMovement, StoreSettings, Variant
 
 
 @admin.register(NotificationEvent)
@@ -59,13 +59,6 @@ class VariantAdmin(admin.ModelAdmin):
     list_filter = ("is_active", "product__category")
     search_fields = ("sku", "product__name")
     readonly_fields = ("stock_on_hand",)
-
-
-@admin.register(Collection)
-class CollectionAdmin(admin.ModelAdmin):
-    list_display = ("title", "slug", "is_active", "sort_order")
-    list_filter = ("is_active",)
-    filter_horizontal = ("products",)
 
 
 class OrderItemInline(admin.TabularInline):

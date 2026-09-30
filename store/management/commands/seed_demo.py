@@ -5,7 +5,7 @@ shop with nothing in it. This loads the catalogue fixture the first time and
 then stands aside: if any product already exists it does nothing, so a restart
 or a redeploy never overwrites what staff have changed in the admin.
 
-The fixture holds products, variants, categories, collections, banners and the
+The fixture holds products, variants, categories, banners and the
 store settings. It deliberately holds no orders, customers or accounts.
 """
 

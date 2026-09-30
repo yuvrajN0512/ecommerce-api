@@ -8,10 +8,10 @@ from PIL import Image, UnidentifiedImageError
 from datetime import datetime, time, timedelta
 from html import escape
 
-from django.db.models import Count, Max, Min, Q, Sum
+from django.db.models import Count, F, Max, Min, Q, Sum, Value
 from django.db import transaction
 from django.core.files.storage import default_storage
-from django.db.models.functions import TruncDate
+from django.db.models.functions import Coalesce, Greatest, TruncDate
 from django.http import HttpResponse, JsonResponse
 from django.utils import timezone
 from rest_framework import generics, status, viewsets
@@ -25,19 +25,24 @@ from rest_framework.permissions import AllowAny, IsAdminUser
 from rest_framework.response import Response
 from rest_framework.throttling import AnonRateThrottle
 
-from .models import Category, Collection, Coupon, HomeBanner, NotificationEvent, Order, OrderItem, Product, ReturnRequest, StaffProfile, StockMovement, StoreSettings, Variant
+from .models import Category, Coupon, ShippingWeightRate, HomeBanner, NotificationEvent, Order, OrderItem, Product, ReturnRequest, StaffProfile, StockMovement, StoreSettings, Variant
 from .integrations import book_icarry_shipment, fetch_razorpay_order, fetch_razorpay_order_payments, fetch_razorpay_payment, refund_razorpay_payment, razorpay_keys, verify_payment_signature, verify_webhook_signature
-from .serializers import (AdminCollectionSerializer, AdminOrderSerializer, AdminProductSerializer,
+from .serializers import (AdminOrderSerializer, AdminWeightRateSerializer, AdminProductSerializer,
                           AdminSettingsSerializer, AdminVariantSerializer,
                           AdminCategorySerializer, AdminCouponSerializer, AdminBannerSerializer, AdminReturnSerializer,
-                          PlaceOrderSerializer, PublicCollectionSerializer, PublicProductSerializer, PublicBannerSerializer, PublicCategorySerializer,
+                          PlaceOrderSerializer, PublicProductSerializer, PublicBannerSerializer, PublicCategorySerializer,
                           QuoteInputSerializer, StockAdjustmentSerializer)
 from .permissions import ALL_PERMISSIONS, CATALOGUE, ROLES, StaffPermission, permissions_for_user, require_permission
-from .services import Conflict, adjust_stock, change_order_status, mark_order_paid, place_order, quote, release_unpaid_order, queue_notification, status_route
+from .services import Conflict, adjust_stock, change_order_status, mark_order_paid, place_order, quote, release_unpaid_order, queue_notification, restock_return, set_incoming, status_route
 
 
 def health(request):
     return JsonResponse({"status": "ok"})
+
+
+# A SKU with this many sellable units or fewer is "low stock". Stated once so the
+# tile, the saved view and the row badge cannot drift apart.
+LOW_STOCK_AT = 5
 
 
 class ProductList(generics.ListAPIView):
@@ -63,12 +68,6 @@ class ProductDetail(generics.RetrieveAPIView):
     serializer_class = PublicProductSerializer
     lookup_field = "slug"
     queryset = ProductList.queryset
-
-
-class CollectionList(generics.ListAPIView):
-    permission_classes = [AllowAny]
-    serializer_class = PublicCollectionSerializer
-    queryset = Collection.objects.filter(is_active=True)
 
 
 class BannerList(generics.ListAPIView):
@@ -349,7 +348,7 @@ def whatsapp_webhook(request):
     return Response({"received": True})
 
 
-UPLOAD_FOLDERS = {"products", "collections", "banners", "categories"}
+UPLOAD_FOLDERS = {"products", "banners", "categories"}
 UPLOAD_FORMATS = {"JPEG": "jpg", "PNG": "png", "WEBP": "webp"}
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024
 # A hero slide can be a short silent clip. Only the banner carries one, and the
@@ -364,7 +363,7 @@ VIDEO_SIGNATURES = {
     "webm": [(0, bytes.fromhex("1a45dfa3"))],
 }
 # Anyone who may edit something that carries a picture may upload one.
-UPLOAD_PERMISSIONS = {"products.edit", "collections.manage", "categories.manage", "content.manage"}
+UPLOAD_PERMISSIONS = {"products.edit", "categories.manage", "content.manage"}
 
 
 def save_uploaded_image(file, folder):
@@ -475,7 +474,15 @@ class StaffVariantViewSet(StaffModelViewSet):
     permission_classes = [StaffPermission]
     required_permission = "products.view"
     permission_map = {"list": "products.view", "retrieve": "products.view", "create": "products.edit", "update": "products.edit", "partial_update": "products.edit", "destroy": "products.edit", "adjust": "inventory.adjust"}
-    queryset = Variant.objects.all().select_related("product")
+    # `committed_units` is annotated rather than read per row: the inventory
+    # screen lists 120 variants a page, and the property would run a query each.
+    # `available_units` is annotated too so the stock filters below can sort and
+    # filter on it in SQL instead of in Python across the whole table.
+    queryset = Variant.objects.all().select_related("product").annotate(
+        committed_units=Coalesce(Variant.committed_subquery(), Value(0)),
+    ).annotate(
+        available_units=Greatest(F("stock_on_hand") - F("committed_units") - F("unavailable"), Value(0)),
+    )
     serializer_class = AdminVariantSerializer
 
     def get_queryset(self):
@@ -486,12 +493,21 @@ class StaffVariantViewSet(StaffModelViewSet):
         if term := params.get("search", "").strip():
             queryset = queryset.filter(Q(sku__icontains=term) | Q(product__name__icontains=term) | Q(product__brand__icontains=term) | Q(option_one__icontains=term) | Q(product__category__icontains=term))
         if stock := params.get("stock", "").strip():
+            # The views read availability, which is what "can I sell this" means.
+            # Filtering on hand would call a variant stocked while every unit of
+            # it was already committed to an order.
             if stock == "low":
-                queryset = queryset.filter(is_active=True, stock_on_hand__gt=0, stock_on_hand__lte=5)
+                queryset = queryset.filter(is_active=True, available_units__gt=0, available_units__lte=LOW_STOCK_AT)
             elif stock == "out":
-                queryset = queryset.filter(is_active=True, stock_on_hand=0)
+                queryset = queryset.filter(is_active=True, available_units=0)
+            elif stock == "committed":
+                queryset = queryset.filter(committed_units__gt=0)
+            elif stock == "incoming":
+                queryset = queryset.filter(incoming__gt=0)
+            elif stock == "unavailable":
+                queryset = queryset.filter(unavailable__gt=0)
             elif stock != "all":
-                raise ValidationError({"stock": "Choose all, low or out."})
+                raise ValidationError({"stock": "Choose all, low, out, committed, incoming or unavailable."})
         if category := params.get("category", "").strip():
             queryset = queryset.filter(product__category__iexact=category)
         return queryset
@@ -501,22 +517,28 @@ class StaffVariantViewSet(StaffModelViewSet):
         serializer = StockAdjustmentSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         variant = adjust_stock(pk, actor=request.user, **serializer.validated_data)
-        return Response(self.get_serializer(variant).data)
+        return Response(self.get_serializer(self.get_queryset().get(pk=variant.pk)).data)
 
-
-class StaffCollectionViewSet(StaffModelViewSet):
-    permission_classes = [StaffPermission]
-    required_permission = "products.view"
-    permission_map = {"list": "products.view", "retrieve": "products.view", "create": "collections.manage", "update": "collections.manage", "partial_update": "collections.manage", "destroy": "collections.manage"}
-    queryset = Collection.objects.all()
-    serializer_class = AdminCollectionSerializer
+    @action(detail=True, methods=["post"], url_path="incoming")
+    def incoming(self, request, pk=None):
+        """Record what is expected from a supplier."""
+        units = request.data.get("units")
+        if not isinstance(units, int) or isinstance(units, bool) or units < 0:
+            raise ValidationError({"units": "Enter a whole number of units, zero or more."})
+        variant = set_incoming(pk, units, str(request.data.get("note", ""))[:250], request.user)
+        return Response(self.get_serializer(self.get_queryset().get(pk=variant.pk)).data)
 
 
 class StaffCategoryViewSet(StaffModelViewSet):
     permission_classes = [StaffPermission]
     required_permission = "products.view"
     permission_map = {"list": "products.view", "retrieve": "products.view", "create": "categories.manage", "update": "categories.manage", "partial_update": "categories.manage", "destroy": "categories.manage"}
-    queryset = Category.objects.all()
+    # The counts the admin list shows, and the same two figures `destroy` below
+    # refuses on, so what the table reports and what blocks a delete agree.
+    queryset = Category.objects.all().annotate(
+        product_count=Count("products", distinct=True),
+        child_count=Count("children", distinct=True),
+    )
     serializer_class = AdminCategorySerializer
 
     def destroy(self, request, *args, **kwargs):
@@ -558,6 +580,17 @@ class StaffCouponViewSet(StaffModelViewSet):
         return Response(priced)
 
 
+class StaffWeightRateViewSet(StaffModelViewSet):
+    """Weight bands for delivery, managed from Shipping and delivery."""
+
+    permission_classes = [StaffPermission]
+    required_permission = "shipping.rates"
+    permission_map = {key: "shipping.rates" for key in
+                      ("list", "retrieve", "create", "update", "partial_update", "destroy")}
+    queryset = ShippingWeightRate.objects.all().select_related("category")
+    serializer_class = AdminWeightRateSerializer
+
+
 class StaffBannerViewSet(StaffModelViewSet):
     permission_classes = [StaffPermission]
     required_permission = "content.manage"
@@ -579,8 +612,8 @@ def _reason(error):
 class StaffOrderViewSet(viewsets.ReadOnlyModelViewSet):
     permission_classes = [StaffPermission]
     required_permission = "orders.view"
-    permission_map = {"list": "orders.view", "retrieve": "orders.view", "create": "orders.edit", "update": "orders.edit", "partial_update": "orders.edit", "destroy": "orders.edit", "transition": "orders.edit", "bulk_transition": "orders.edit", "bulk_capture": "orders.capture_payment", "record_manual_payment": "orders.capture_payment", "collect_cod": "orders.capture_payment", "review_payment": "orders.capture_payment", "close_unpaid": "orders.capture_payment", "book_icarry": "shipping.book", "ship_manually": "shipping.book", "invoice": "orders.print", "invoices": "orders.print"}
-    queryset = Order.objects.all().prefetch_related("items")
+    permission_map = {"list": "orders.view", "retrieve": "orders.view", "create": "orders.edit", "update": "orders.edit", "partial_update": "orders.edit", "destroy": "orders.edit", "transition": "orders.edit", "bulk_transition": "orders.edit", "archive": "orders.edit", "note": "orders.edit", "bulk_capture": "orders.capture_payment", "record_manual_payment": "orders.capture_payment", "collect_cod": "orders.capture_payment", "review_payment": "orders.capture_payment", "close_unpaid": "orders.capture_payment", "book_icarry": "shipping.book", "ship_manually": "shipping.book", "invoice": "orders.print", "invoices": "orders.print"}
+    queryset = Order.objects.all().select_related("return_request").prefetch_related("items")
     serializer_class = AdminOrderSerializer
 
     def get_queryset(self):
@@ -590,6 +623,19 @@ class StaffOrderViewSet(viewsets.ReadOnlyModelViewSet):
         params = self.request.query_params
         if term := params.get("search", "").strip():
             queryset = queryset.filter(Q(number__icontains=term) | Q(guest_name__icontains=term) | Q(mobile__icontains=term) | Q(pincode__icontains=term))
+        if view := params.get("view", "").strip():
+            if view == "unfulfilled":
+                queryset = queryset.filter(archived_at__isnull=True, status__in=[Order.Status.PLACED, Order.Status.CONFIRMED, Order.Status.PROCESSING, Order.Status.ON_HOLD, Order.Status.PACKED])
+            elif view == "unpaid":
+                queryset = queryset.filter(archived_at__isnull=True).exclude(status__in=[Order.Status.CANCELLED, Order.Status.REFUNDED]).exclude(payment_status__in=[Order.PaymentStatus.PAID, Order.PaymentStatus.REFUNDED])
+            elif view == "open":
+                queryset = queryset.filter(archived_at__isnull=True).exclude(status__in=[Order.Status.CANCELLED, Order.Status.REFUNDED])
+            elif view == "archived":
+                queryset = queryset.filter(archived_at__isnull=False)
+            elif view == "returns":
+                queryset = queryset.filter(return_request__isnull=False)
+            elif view != "all":
+                raise ValidationError({"view": "Invalid order view."})
         if status_filter := params.get("status", "").strip():
             statuses = {"open": [Order.Status.PLACED, Order.Status.CONFIRMED, Order.Status.PROCESSING, Order.Status.PACKED],
                         "returns": [Order.Status.RETURNED, Order.Status.REFUNDED]}
@@ -603,6 +649,8 @@ class StaffOrderViewSet(viewsets.ReadOnlyModelViewSet):
             if payment not in Order.PaymentStatus.values:
                 raise ValidationError({"payment": "Invalid payment status filter."})
             queryset = queryset.filter(payment_status=payment)
+            if payment == Order.PaymentStatus.COD_DUE:
+                queryset = queryset.exclude(status__in=[Order.Status.CANCELLED, Order.Status.REFUNDED])
         if method := params.get("method", "").strip():
             if method not in Order.PaymentMethod.values:
                 raise ValidationError({"method": "Invalid payment method filter."})
@@ -610,10 +658,32 @@ class StaffOrderViewSet(viewsets.ReadOnlyModelViewSet):
         return queryset
 
     @action(detail=True, methods=["post"])
+    def archive(self, request, pk=None):
+        order = self.get_object()
+        archived = request.data.get("archived")
+        if not isinstance(archived, bool):
+            raise ValidationError({"archived": "Choose whether to archive this order."})
+        order.archived_at = timezone.now() if archived else None
+        order.save(update_fields=["archived_at", "updated_at"])
+        return Response(self.get_serializer(order).data)
+
+    @action(detail=True, methods=["post"])
+    def note(self, request, pk=None):
+        order = self.get_object()
+        note = request.data.get("note")
+        if not isinstance(note, str) or len(note) > 1000:
+            raise ValidationError({"note": "Enter a note of at most 1000 characters."})
+        order.staff_note = note.strip()
+        order.save(update_fields=["staff_note", "updated_at"])
+        return Response(self.get_serializer(order).data)
+
+    @action(detail=True, methods=["post"])
     def transition(self, request, pk=None):
         target = request.data.get("status")
         if target not in Order.Status.values:
             raise ValidationError({"status": "Invalid order status."})
+        if target == Order.Status.CANCELLED and "orders.cancel" not in permissions_for_user(request.user):
+            raise PermissionDenied("Your account cannot cancel orders.")
         order = change_order_status(pk, target, request.data.get("tracking_number"), request.data.get("staff_note"))
         return Response(self.get_serializer(order).data)
 
@@ -635,6 +705,8 @@ class StaffOrderViewSet(viewsets.ReadOnlyModelViewSet):
         target = request.data.get("status")
         if target not in Order.Status.values:
             raise ValidationError({"status": "Invalid order status."})
+        if target == Order.Status.CANCELLED and "orders.cancel" not in permissions_for_user(request.user):
+            raise PermissionDenied("Your account cannot cancel orders.")
         updated, skipped = [], []
         for order in self._selected(request):
             if order.status == target:
@@ -892,6 +964,10 @@ class StaffReturnViewSet(viewsets.ReadOnlyModelViewSet):
         item.status = target
         item.staff_note = str(request.data.get("staff_note", ""))[:1000]
         item.save(update_fields=["status", "staff_note", "updated_at"])
+        if target == "received":
+            # The goods are back on the shelf, so they go back on hand. Guarded by
+            # the transition map above, which only reaches "received" once.
+            restock_return(item, actor=request.user if request.user.is_authenticated else None)
         if target == "received" and item.order.status == Order.Status.DELIVERED:
             item.order.status = Order.Status.RETURNED
             item.order.save(update_fields=["status", "updated_at"])
@@ -1080,9 +1156,9 @@ def staff_dashboard(request):
         "total_orders": orders_in_period.count(),
         "total_customers": orders_in_period.values("mobile").distinct().count(),
         "total_products": Product.objects.count(),
-        "orders_to_fulfil": Order.objects.filter(status__in=[Order.Status.PLACED, Order.Status.CONFIRMED, Order.Status.PROCESSING, Order.Status.PACKED]).count(),
-        "awaiting_shipment": Order.objects.filter(status=Order.Status.PACKED).count(),
-        "payment_issues": Order.objects.filter(payment_status=Order.PaymentStatus.FAILED).count(),
+        "orders_to_fulfil": Order.objects.filter(archived_at__isnull=True, status__in=[Order.Status.PLACED, Order.Status.CONFIRMED, Order.Status.PROCESSING, Order.Status.ON_HOLD, Order.Status.PACKED]).count(),
+        "unpaid_orders": Order.objects.filter(archived_at__isnull=True).exclude(status__in=[Order.Status.CANCELLED, Order.Status.REFUNDED]).exclude(payment_status__in=[Order.PaymentStatus.PAID, Order.PaymentStatus.REFUNDED]).count(),
+        "return_requests": ReturnRequest.objects.filter(status__in=[ReturnRequest.Status.REQUESTED, ReturnRequest.Status.APPROVED, ReturnRequest.Status.RECEIVED]).count(),
         "draft_products": Product.objects.filter(status=Product.Status.DRAFT).count(),
         "products_active": Product.objects.filter(status=Product.Status.ACTIVE).count(),
         "low_stock_variants": Variant.objects.filter(is_active=True, stock_on_hand__gt=0, stock_on_hand__lte=5).count(),
@@ -1103,6 +1179,8 @@ def staff_payment_summary(request):
     breakdown = {}
     for value, title in Order.PaymentStatus.choices:
         queryset = orders.filter(payment_status=value)
+        if value == Order.PaymentStatus.COD_DUE:
+            queryset = queryset.exclude(status__in=[Order.Status.CANCELLED, Order.Status.REFUNDED])
         breakdown[value] = {
             "label": title,
             "count": queryset.count(),
@@ -1180,22 +1258,59 @@ def staff_return_summary(request):
 @permission_classes([IsAdminUser])
 @require_permission("customers.view")
 def staff_customers(request):
+    """One row per guest, keyed on the mobile number used at checkout.
+
+    The store has no accounts, so a "customer" is a mobile number and whatever
+    the most recent order said about them. `search`, `view` and `sort` mirror the
+    controls on the Customers screen so the list is narrowed in SQL rather than
+    in the browser.
+    """
     orders = Order.objects.all()
-    term = request.query_params.get("search", "").strip()
-    if term:
+    if term := request.query_params.get("search", "").strip():
         orders = orders.filter(Q(mobile__icontains=term) | Q(guest_name__icontains=term) | Q(number__icontains=term))
     customers = orders.values("mobile").annotate(
         total_orders=Count("id"), first_order_at=Min("created_at"), last_order_at=Max("created_at"),
         collected_paise=Sum("total_paise", filter=Q(payment_status=Order.PaymentStatus.PAID)),
         refunded_paise=Sum("total_paise", filter=Q(payment_status=Order.PaymentStatus.REFUNDED)),
-    ).order_by("-last_order_at", "mobile")
+    )
+    view = request.query_params.get("view", "all")
+    if view == "repeat":
+        customers = customers.filter(total_orders__gt=1)
+    elif view == "new":
+        # First ordered within the last 30 days.
+        customers = customers.filter(first_order_at__gte=timezone.now() - timedelta(days=30))
+    elif view != "all":
+        raise ValidationError({"view": "Choose all, repeat or new."})
+    orderings = {
+        "recent": ("-last_order_at", "mobile"),
+        "oldest": ("last_order_at", "mobile"),
+        "spend": ("-collected_paise", "mobile"),
+        "orders": ("-total_orders", "mobile"),
+    }
+    sort = request.query_params.get("sort", "recent")
+    if sort not in orderings:
+        raise ValidationError({"sort": "Unknown sort."})
+    customers = customers.order_by(*orderings[sort])[:120]
+
+    # The name and the place come from each guest's most recent order. Fetched in
+    # one query keyed by mobile rather than one query per row, which is what the
+    # previous loop did.
+    numbers = [row["mobile"] for row in customers]
+    latest = {}
+    for order in Order.objects.filter(mobile__in=numbers).order_by("mobile", "-created_at"):
+        latest.setdefault(order.mobile, order)
     result = []
-    for row in customers[:120]:
-        latest = Order.objects.filter(mobile=row["mobile"]).first()
-        result.append({**row, "name": latest.guest_name if latest else "",
-                       "masked_mobile": f"******{row['mobile'][-4:]}",
-                       "collected_paise": row["collected_paise"] or 0,
-                       "refunded_paise": row["refunded_paise"] or 0})
+    for row in customers:
+        order = latest.get(row["mobile"])
+        result.append({
+            **row,
+            "name": order.guest_name if order else "",
+            "city": order.city if order else "",
+            "state": order.state if order else "",
+            "masked_mobile": f"******{row['mobile'][-4:]}",
+            "collected_paise": row["collected_paise"] or 0,
+            "refunded_paise": row["refunded_paise"] or 0,
+        })
     return Response(result)
 
 
@@ -1245,10 +1360,27 @@ def staff_stock_history(request):
 @permission_classes([IsAdminUser])
 @require_permission("products.view")
 def staff_inventory_summary(request):
-    active = Variant.objects.filter(is_active=True)
+    """The inventory totals, in Shopify's four states.
+
+    Every figure is computed from the same annotated queryset the table uses, so
+    a tile and the rows it filters to can never disagree.
+    """
+    active = Variant.objects.filter(is_active=True).annotate(
+        committed_units=Coalesce(Variant.committed_subquery(), Value(0)),
+    ).annotate(
+        available_units=Greatest(F("stock_on_hand") - F("committed_units") - F("unavailable"), Value(0)),
+    )
+    totals = active.aggregate(
+        on_hand=Sum("stock_on_hand"), unavailable=Sum("unavailable"),
+        incoming=Sum("incoming"), committed=Sum("committed_units"), available=Sum("available_units"),
+    )
     return Response({
         "active_skus": active.count(),
-        "units_on_hand": active.aggregate(total=Sum("stock_on_hand"))["total"] or 0,
-        "low_stock": active.filter(stock_on_hand__gt=0, stock_on_hand__lte=5).count(),
-        "out_of_stock": active.filter(stock_on_hand=0).count(),
+        "units_on_hand": totals["on_hand"] or 0,
+        "committed": totals["committed"] or 0,
+        "unavailable": totals["unavailable"] or 0,
+        "incoming": totals["incoming"] or 0,
+        "available": totals["available"] or 0,
+        "low_stock": active.filter(available_units__gt=0, available_units__lte=LOW_STOCK_AT).count(),
+        "out_of_stock": active.filter(available_units=0).count(),
     })

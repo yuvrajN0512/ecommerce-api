@@ -11,7 +11,7 @@ from django.utils import timezone
 from rest_framework.exceptions import APIException, ValidationError
 
 from .integrations import create_razorpay_order
-from .models import Coupon, NotificationEvent, Order, OrderItem, Product, StockMovement, StoreSettings, Variant
+from .models import Coupon, NotificationEvent, Order, OrderItem, Product, ShippingWeightRate, StockMovement, StoreSettings, Variant
 
 
 class Conflict(APIException):
@@ -61,10 +61,39 @@ def _lines(data, lock=False):
         variant = found.get(key)
         if variant is None:
             raise ValidationError({"items": f"{key[0]} ({key[1]}) is unavailable."})
-        if variant.stock_on_hand < quantity:
-            raise Conflict(f"Only {variant.stock_on_hand} units remain for {variant.sku}.")
+        # Available, not on hand: units already committed to an unshipped order
+        # are still physically here but are spoken for, and damaged stock is
+        # counted on hand too. Selling against either would oversell.
+        if (sellable := variant.available) < quantity:
+            raise Conflict(f"Only {sellable} units remain for {variant.sku}.")
         lines.append((variant, quantity))
     return lines
+
+
+
+def _weight_fees(lines, settings, state):
+    """The delivery fee each weight-priced category contributes, by category id.
+
+    A category is weight-priced only while it has bands. Its lines are weighed
+    together and the band covering that weight sets the fee. A weight no band
+    covers returns nothing for that category, so it falls back to the flat rate
+    below rather than being priced at zero.
+    """
+    grams = {}
+    for variant, quantity in lines:
+        category_id = variant.product.category_ref_id
+        if category_id is None:
+            continue
+        grams[category_id] = grams.get(category_id, 0) + variant.weight_grams * quantity
+    if not grams:
+        return {}
+    fees = {}
+    rates = ShippingWeightRate.objects.filter(category_id__in=grams)
+    for category_id, weight in grams.items():
+        band = next((rate for rate in rates if rate.category_id == category_id and rate.covers(weight)), None)
+        if band is not None:
+            fees[category_id] = band.fee_paise_for_state(settings, state)
+    return fees
 
 
 def quote(data, lock=False):
@@ -77,11 +106,20 @@ def quote(data, lock=False):
     # dearest applicable rate carries the order: one parcel, one rate, and adding a
     # small item never raises what a big one already costs. Categories without their
     # own rate fall back to the store rate.
+    #
+    # A category can be priced by weight instead of by a flat figure -- filament and
+    # resin are bought by the kilogram. Its candidate fee comes from the band its own
+    # lines weigh, not the whole cart: a spool does not get dearer because a printer
+    # is in the basket beside it. Everything else is unchanged, including which rate
+    # wins.
+    weight_fees = _weight_fees(lines, settings, state)
     line_fees = [
         settings.category_fee_paise_for_state(variant.product.category_ref, state)
         for variant, _ in lines
+        if variant.product.category_ref_id not in weight_fees
     ]
-    state_fee = max((fee if fee is not None else store_fee for fee in line_fees), default=store_fee)
+    candidates = [fee if fee is not None else store_fee for fee in line_fees] + list(weight_fees.values())
+    state_fee = max(candidates, default=store_fee)
     shipping = 0 if settings.free_shipping_threshold_paise and subtotal >= settings.free_shipping_threshold_paise else state_fee
     discount = 0
     coupon_code = data.get("coupon_code", "").strip().upper()
@@ -96,8 +134,7 @@ def quote(data, lock=False):
             raise ValidationError({"coupon_code": "This order does not meet the coupon minimum."})
         product_ids = set(coupon.products.values_list("id", flat=True))
         category_ids = set(coupon.categories.values_list("id", flat=True))
-        collection_product_ids = set(Product.objects.filter(collections__in=coupon.collections.all()).values_list("id", flat=True))
-        eligible = sum(v.price_paise * quantity for v, quantity in lines if (not product_ids and not category_ids and not collection_product_ids) or v.product_id in product_ids or v.product.category_ref_id in category_ids or v.product_id in collection_product_ids)
+        eligible = sum(v.price_paise * quantity for v, quantity in lines if (not product_ids and not category_ids) or v.product_id in product_ids or v.product.category_ref_id in category_ids)
         if not eligible:
             raise ValidationError({"coupon_code": "This coupon does not apply to these products."})
         if coupon.kind == Coupon.Kind.PERCENT:
@@ -160,9 +197,10 @@ def place_order(data, idempotency_key):
             option_one=variant.option_one, option_two=variant.option_two, unit_price_paise=variant.price_paise,
             quantity=quantity, line_total_paise=variant.price_paise * quantity,
         )
-        variant.stock_on_hand -= quantity
-        variant.save(update_fields=["stock_on_hand"])
-        StockMovement.objects.create(variant=variant, delta=-quantity, reason=StockMovement.Reason.ORDER, order=order)
+        # Placing an order commits the units; it does not remove them from the
+        # warehouse. `Variant.committed` reads that straight off the OrderItem
+        # above, so there is nothing to write here and no movement to record --
+        # on hand only changes when the parcel actually ships.
     if not is_cod:
         order.razorpay_order_id = create_razorpay_order(order)
         order.save(update_fields=["razorpay_order_id", "updated_at"])
@@ -194,13 +232,88 @@ def mark_order_paid(razorpay_order_id, payment):
 
 @transaction.atomic
 def adjust_stock(variant_id, delta, reason, note, actor):
+    """Move units between the inventory states, the way Shopify's adjustments do.
+
+    `delta` is signed and its meaning depends on the reason, because the states
+    it touches differ:
+
+    * received / correction / return move units in or out of `on hand`
+    * damage (negative) moves units from sellable into `unavailable` without
+      changing `on hand` -- damaged goods are still on the shelf, just not for
+      sale -- and release (positive) is its counterpart, putting them back
+
+    Both of those subtract the delta from `unavailable`, which is why they share
+    a branch: damage arrives negative and release positive.
+
+    Committed is never written here. It belongs to the orders.
+    """
     variant = Variant.objects.select_for_update().get(pk=variant_id)
-    if variant.stock_on_hand + delta < 0:
-        raise Conflict("Adjustment would make stock negative.")
-    variant.stock_on_hand += delta
-    variant.save(update_fields=["stock_on_hand"])
+    if reason in {StockMovement.Reason.DAMAGE, StockMovement.Reason.RELEASE}:
+        unavailable = variant.unavailable - delta
+        if unavailable < 0:
+            raise Conflict("There are not that many units held as unavailable.")
+        if unavailable > variant.stock_on_hand:
+            raise Conflict("Cannot hold more units than are on hand.")
+        # Writing off stock that is already promised to someone would leave an
+        # order that cannot be filled, so the shortfall is refused here.
+        if variant.stock_on_hand - unavailable < variant.committed:
+            raise Conflict(f"{variant.committed} units are committed to unshipped orders and cannot be written off.")
+        variant.unavailable = unavailable
+        variant.save(update_fields=["unavailable"])
+    else:
+        on_hand = variant.stock_on_hand + delta
+        if on_hand < 0:
+            raise Conflict("Adjustment would make stock negative.")
+        if on_hand < variant.unavailable:
+            raise Conflict("Adjustment would leave fewer units on hand than are held as unavailable.")
+        if on_hand - variant.unavailable < variant.committed:
+            raise Conflict(f"{variant.committed} units are committed to unshipped orders and cannot be removed.")
+        variant.stock_on_hand = on_hand
+        # Receiving stock settles what was expected from the supplier.
+        fields = ["stock_on_hand"]
+        if reason == StockMovement.Reason.RECEIVED and delta > 0 and variant.incoming:
+            variant.incoming = max(variant.incoming - delta, 0)
+            fields.append("incoming")
+        variant.save(update_fields=fields)
     StockMovement.objects.create(variant=variant, delta=delta, reason=reason, note=note, actor=actor)
     return variant
+
+
+@transaction.atomic
+def set_incoming(variant_id, units, note, actor):
+    """Record what is expected from a supplier. Not stock, so it moves no state."""
+    variant = Variant.objects.select_for_update().get(pk=variant_id)
+    variant.incoming = max(int(units), 0)
+    variant.save(update_fields=["incoming"])
+    return variant
+
+
+@transaction.atomic
+def restock_return(return_request, actor=None):
+    """Put a received return's units back on hand.
+
+    Returns had never restocked anything: the RETURN reason existed on
+    StockMovement but nothing wrote one, so returned goods silently left the
+    inventory for good.
+
+    Only units that actually left restock, and only once. The shipment is what
+    took them off the shelf, so its movement is the evidence that there is
+    anything to put back: without this an order marked delivered without ever
+    shipping would invent stock, and a second call would invent it again.
+    """
+    order = return_request.order
+    shipped = StockMovement.objects.filter(order=order, reason=StockMovement.Reason.ORDER).exists()
+    already = StockMovement.objects.filter(order=order, reason=StockMovement.Reason.RETURN).exists()
+    if not shipped or already:
+        return
+    for item in return_request.order.items.select_related("variant").order_by("variant_id"):
+        variant = Variant.objects.select_for_update().get(pk=item.variant_id)
+        variant.stock_on_hand += item.quantity
+        variant.save(update_fields=["stock_on_hand"])
+        StockMovement.objects.create(
+            variant=variant, delta=item.quantity, reason=StockMovement.Reason.RETURN,
+            order=return_request.order, actor=actor, note=f"Return {return_request.order.number} received",
+        )
 
 
 # An order may be put on hold from any stage before dispatch, and resumes to the
@@ -253,12 +366,18 @@ def change_order_status(order_id, status, tracking_number=None, staff_note=None)
         raise Conflict("Paid orders require payment and refund reconciliation before cancellation. Contact support for manual review.")
     if status == Order.Status.SHIPPED and not (tracking_number or order.tracking_number):
         raise ValidationError({"tracking_number": "A tracking number is required before shipping."})
-    if status == Order.Status.CANCELLED:
+    # Cancelling no longer restocks: an unshipped order never took the units out
+    # of the warehouse, it only held them as committed, and leaving CANCELLED out
+    # of UNFULFILLED_STATUSES releases that on its own. An order cannot reach
+    # CANCELLED from SHIPPED, so there is no case here where stock did leave.
+    if status == Order.Status.SHIPPED:
         for item in order.items.select_related("variant").order_by("variant_id"):
             variant = Variant.objects.select_for_update().get(pk=item.variant_id)
-            variant.stock_on_hand += item.quantity
+            if variant.stock_on_hand < item.quantity:
+                raise Conflict(f"Only {variant.stock_on_hand} units are on hand for {variant.sku}.")
+            variant.stock_on_hand -= item.quantity
             variant.save(update_fields=["stock_on_hand"])
-            StockMovement.objects.create(variant=variant, delta=item.quantity, reason=StockMovement.Reason.CANCELLATION, order=order)
+            StockMovement.objects.create(variant=variant, delta=-item.quantity, reason=StockMovement.Reason.ORDER, order=order)
     order.status = status
     if tracking_number is not None:
         order.tracking_number = tracking_number
@@ -278,11 +397,8 @@ def release_unpaid_order(order_id):
             or order.status != Order.Status.PLACED or not order.payment_expires_at
             or order.payment_expires_at > timezone.now() - timedelta(days=7)):
         raise Conflict("Only old, unpaid online orders can be closed.")
-    for item in order.items.select_related("variant").order_by("variant_id"):
-        variant = Variant.objects.select_for_update().get(pk=item.variant_id)
-        variant.stock_on_hand += item.quantity
-        variant.save(update_fields=["stock_on_hand"])
-        StockMovement.objects.create(variant=variant, delta=item.quantity, reason=StockMovement.Reason.CANCELLATION, order=order, note="Unpaid checkout closed after Razorpay review")
+    # Nothing to restock: the order never shipped, so its units were only ever
+    # committed, and cancelling it releases them by itself.
     order.status = Order.Status.CANCELLED
     order.payment_status = Order.PaymentStatus.FAILED
     order.staff_note = "Unpaid online checkout closed after provider review. A late capture requires refund review."

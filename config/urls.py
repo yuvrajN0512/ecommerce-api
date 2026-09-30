@@ -12,12 +12,12 @@ from store import staff_auth
 router = DefaultRouter()
 router.register("products", views.StaffProductViewSet, basename="staff-products")
 router.register("variants", views.StaffVariantViewSet, basename="staff-variants")
-router.register("collections", views.StaffCollectionViewSet, basename="staff-collections")
 router.register("orders", views.StaffOrderViewSet, basename="staff-orders")
 router.register("returns", views.StaffReturnViewSet, basename="staff-returns")
 router.register("categories", views.StaffCategoryViewSet, basename="staff-categories")
 router.register("coupons", views.StaffCouponViewSet, basename="staff-coupons")
 router.register("banners", views.StaffBannerViewSet, basename="staff-banners")
+router.register("weight-rates", views.StaffWeightRateViewSet, basename="staff-weight-rates")
 
 urlpatterns = [
     path("health/", views.health),
@@ -27,7 +27,6 @@ urlpatterns = [
     path("admin/", admin.site.urls),
     path("api/v1/products/", views.ProductList.as_view()),
     path("api/v1/products/<slug:slug>/", views.ProductDetail.as_view()),
-    path("api/v1/collections/", views.CollectionList.as_view()),
     path("api/v1/banners/", views.BannerList.as_view()),
     path("api/v1/categories/", views.CategoryPageList.as_view()),
     path("api/v1/categories/<slug:slug>/", views.CategoryPageDetail.as_view()),

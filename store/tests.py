@@ -11,6 +11,7 @@ from urllib.parse import parse_qs
 from PIL import Image
 
 from django.contrib.auth import get_user_model
+from django.core.cache import cache
 from django.core.management import call_command
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase
@@ -18,9 +19,9 @@ from django.test import override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
 
-from .services import change_order_status, status_route
+from .services import change_order_status, restock_return, status_route
 from .permissions import ALL_PERMISSIONS, ROLES
-from .models import Category, Collection, Coupon, NotificationEvent, Order, Product, ReturnRequest, StaffProfile, StockMovement, StoreSettings, Variant
+from .models import Category, Coupon, ShippingWeightRate, NotificationEvent, Order, Product, ReturnRequest, StaffProfile, StockMovement, StoreSettings, Variant
 from .integrations import book_icarry_shipment
 
 
@@ -43,6 +44,10 @@ class StoreAPITests(TestCase):
         self.assertEqual(Order.objects.count(), 0)
 
     def setUp(self):
+        # DRF counts anonymous requests in the cache, which is not rolled back
+        # between tests the way the database is. Without this the suite passes
+        # or fails by ordering: enough earlier tests and a later one is throttled.
+        cache.clear()
         self.client = APIClient()
         self.product = Product.objects.create(slug="linen-shirt", name="Linen Shirt", category="Shirts", brand="Yuvii", status="active")
         self.variant = Variant.objects.create(product=self.product, sku="YV-LIN-M", option_one="M", option_two="Ivory", price_paise=149900, stock_on_hand=3)
@@ -72,24 +77,93 @@ class StoreAPITests(TestCase):
         self.assertEqual(page.data["headline"], "Made for bright days")
         self.assertEqual(page.data["products"], ["linen-shirt"])
 
-    def test_staff_collection_keeps_product_order_and_publication_state(self):
-        second = Product.objects.create(slug="cotton-tee", name="Cotton Tee", category="T-shirts", brand="Yuvii", status="active")
-        Variant.objects.create(product=second, sku="YV-TEE-M", option_one="M", option_two="Navy", price_paise=99900, stock_on_hand=2)
-        staff = get_user_model().objects.create_user("catalogue_staff", password="secret", is_staff=True)
-        self.client.force_authenticate(staff)
-        payload = {"title": "Weekend edit", "slug": "weekend-edit", "description": "Easy styles", "products": [second.id, self.product.id], "product_order": [second.id, self.product.id], "seo_title": "Weekend clothing", "seo_description": "Shop the Yuvii weekend edit.", "is_active": True, "sort_order": 2}
-        created = self.client.post("/api/v1/staff/collections/", payload, format="json")
-        self.assertEqual(created.status_code, 201, created.data)
-        item = Collection.objects.get(slug="weekend-edit")
-        self.assertEqual(item.product_order, [second.id, self.product.id])
-        invalid = self.client.patch(f"/api/v1/staff/collections/{item.id}/", {"products": [second.id, self.product.id], "product_order": [second.id]}, format="json")
-        self.assertEqual(invalid.status_code, 400)
-        self.client.force_authenticate(user=None)
-        public = self.client.get("/api/v1/collections/")
-        self.assertEqual(public.status_code, 200)
-        self.assertEqual(public.data["results"][0]["products"], ["cotton-tee", "linen-shirt"])
+    def test_inventory_states_follow_the_order_lifecycle(self):
+        """On hand, committed and available across place -> ship -> return.
 
-    def test_guest_order_is_idempotent_and_reduces_stock(self):
+        This is the whole point of the four-state model: the shelf count only
+        moves when goods physically move, and availability reacts immediately.
+        """
+        order_response = self.client.post("/api/v1/orders/", self.payload, format="json",
+                                          HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()))
+        self.assertEqual(order_response.status_code, 201, order_response.data)
+        order = Order.objects.get()
+        self.variant.refresh_from_db()
+        self.assertEqual((self.variant.stock_on_hand, self.variant.committed, self.variant.available), (3, 2, 1))
+
+        # The storefront must read availability, or it keeps selling committed units.
+        option = self.client.get("/api/v1/products/").data["results"][0]["options"][0]
+        self.assertTrue(option["in_stock"])
+
+        change_order_status(order.id, Order.Status.PACKED)
+        self.variant.refresh_from_db()
+        self.assertEqual((self.variant.stock_on_hand, self.variant.committed), (3, 2))
+        change_order_status(order.id, Order.Status.SHIPPED, tracking_number="TRK-1")
+        self.variant.refresh_from_db()
+        # Shipped: the units have left, so they are no longer committed either.
+        self.assertEqual((self.variant.stock_on_hand, self.variant.committed, self.variant.available), (1, 0, 1))
+        self.assertEqual(StockMovement.objects.filter(reason=StockMovement.Reason.ORDER).count(), 1)
+
+        change_order_status(order.id, Order.Status.DELIVERED)
+        request = ReturnRequest.objects.create(order=order, reason="Wrong size")
+        restock_return(request)
+        self.variant.refresh_from_db()
+        self.assertEqual(self.variant.stock_on_hand, 3)
+        # Restocking twice would invent stock, so a second call does nothing.
+        restock_return(request)
+        self.variant.refresh_from_db()
+        self.assertEqual(self.variant.stock_on_hand, 3)
+
+    def test_cancelling_an_unshipped_order_releases_without_restocking(self):
+        """A cancelled order never shipped, so there is nothing to put back.
+
+        The old flow deducted at placement and added back on cancellation. Both
+        halves are gone: dropping out of UNFULFILLED_STATUSES releases the
+        commitment on its own, and inventing a restock movement here would
+        double the stock of every cancelled order.
+        """
+        self.client.post("/api/v1/orders/", self.payload, format="json", HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()))
+        order = Order.objects.get()
+        self.variant.refresh_from_db()
+        self.assertEqual(self.variant.available, 1)
+        change_order_status(order.id, Order.Status.CANCELLED)
+        self.variant.refresh_from_db()
+        self.assertEqual((self.variant.stock_on_hand, self.variant.committed, self.variant.available), (3, 0, 3))
+        self.assertEqual(StockMovement.objects.count(), 0)
+
+    def test_damaged_stock_is_unavailable_but_still_on_hand(self):
+        """Damage does not leave the warehouse; it stops being sellable."""
+        staff = get_user_model().objects.create_user("inv_staff", password="secret", is_staff=True, is_superuser=True)
+        self.client.force_authenticate(staff)
+        damaged = self.client.post(f"/api/v1/staff/variants/{self.variant.id}/adjust/",
+                                   {"delta": -1, "reason": "damage", "note": "Crushed in transit"}, format="json")
+        self.assertEqual(damaged.status_code, 200, damaged.data)
+        self.variant.refresh_from_db()
+        self.assertEqual((self.variant.stock_on_hand, self.variant.unavailable, self.variant.available), (3, 1, 2))
+        released = self.client.post(f"/api/v1/staff/variants/{self.variant.id}/adjust/",
+                                    {"delta": 1, "reason": "release", "note": "Inspected, fine"}, format="json")
+        self.assertEqual(released.status_code, 200, released.data)
+        self.variant.refresh_from_db()
+        self.assertEqual((self.variant.unavailable, self.variant.available), (0, 3))
+
+    def test_committed_units_cannot_be_written_off_or_removed(self):
+        """Stock promised to an unshipped order is not free to take away."""
+        self.client.post("/api/v1/orders/", self.payload, format="json", HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()))
+        staff = get_user_model().objects.create_user("inv_staff2", password="secret", is_staff=True, is_superuser=True)
+        self.client.force_authenticate(staff)
+        # 3 on hand, 2 committed: only one unit is genuinely free.
+        for payload in ({"delta": -2, "reason": "damage", "note": "Write off"},
+                        {"delta": -2, "reason": "correction", "note": "Recount"}):
+            response = self.client.post(f"/api/v1/staff/variants/{self.variant.id}/adjust/", payload, format="json")
+            self.assertEqual(response.status_code, 409, response.data)
+        self.variant.refresh_from_db()
+        self.assertEqual(self.variant.stock_on_hand, 3)
+
+    def test_guest_order_is_idempotent_and_commits_stock(self):
+        """Placing an order commits units; it does not take them off the shelf.
+
+        On hand only falls when the parcel ships, so a placed order leaves the
+        warehouse count alone and shows up as committed instead.
+        """
         key = str(uuid.uuid4())
         first = self.client.post("/api/v1/orders/", self.payload, format="json", HTTP_IDEMPOTENCY_KEY=key)
         self.assertEqual(first.status_code, 201, first.data)
@@ -97,8 +171,11 @@ class StoreAPITests(TestCase):
         self.assertEqual(second.status_code, 200)
         self.assertEqual(Order.objects.count(), 1)
         self.variant.refresh_from_db()
-        self.assertEqual(self.variant.stock_on_hand, 1)
-        self.assertEqual(StockMovement.objects.count(), 1)
+        self.assertEqual(self.variant.stock_on_hand, 3)
+        self.assertEqual(self.variant.committed, 2)
+        self.assertEqual(self.variant.available, 1)
+        # Nothing physically moved, so nothing is written to the audit trail.
+        self.assertEqual(StockMovement.objects.count(), 0)
         self.assertEqual(list(NotificationEvent.objects.values_list("event_type", flat=True)), ["order_placed"])
         changed = {**self.payload, "name": "Other"}
         self.assertEqual(self.client.post("/api/v1/orders/", changed, format="json", HTTP_IDEMPOTENCY_KEY=key).status_code, 409)
@@ -110,7 +187,8 @@ class StoreAPITests(TestCase):
                                     HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()))
         self.assertEqual(response.status_code, 201, response.data)
         self.variant.refresh_from_db()
-        self.assertEqual(self.variant.stock_on_hand, 1)
+        self.assertEqual(self.variant.stock_on_hand, 3)
+        self.assertEqual(self.variant.available, 1)
         self.assertEqual(Order.objects.count(), 1)
 
     def test_cod_order_does_not_require_delivery_zone(self):
@@ -244,7 +322,9 @@ class StoreAPITests(TestCase):
             order = Order.objects.get()
             self.assertEqual(order.payment_status, "pending")
             self.variant.refresh_from_db()
-            self.assertEqual(self.variant.stock_on_hand, 1)
+            # Committed, not shipped, so the shelf count is untouched.
+            self.assertEqual(self.variant.stock_on_hand, 3)
+            self.assertEqual(self.variant.available, 1)
 
             def webhook(event):
                 body = json.dumps(event, separators=(",", ":")).encode()
@@ -574,6 +654,28 @@ class StoreAPITests(TestCase):
         self.assertIn("not a GST tax invoice", body)
         self.assertEqual(self.client.get("/api/v1/staff/orders/invoices/?ids=").status_code, 400)
 
+    def test_order_work_views_archive_and_internal_note(self):
+        first, second = self._bulk_setup(orders=2)
+        base = "/api/v1/staff/orders/"
+        self.assertEqual(self.client.get(base + "?view=unfulfilled").data["count"], 2)
+        archived = self.client.post(f"{base}{first.id}/archive/", {"archived": True}, format="json")
+        self.assertEqual(archived.status_code, 200, archived.data)
+        self.assertIsNotNone(archived.data["archived_at"])
+        self.assertEqual([row["id"] for row in self.client.get(base + "?view=archived").data["results"]], [first.id])
+        self.assertEqual([row["id"] for row in self.client.get(base + "?view=unfulfilled").data["results"]], [second.id])
+        note = self.client.post(f"{base}{first.id}/note/", {"note": "Pack the fragile nozzle separately."}, format="json")
+        self.assertEqual(note.status_code, 200, note.data)
+        self.assertEqual(note.data["staff_note"], "Pack the fragile nozzle separately.")
+        self.assertEqual(self.client.get(base + "?view=unknown").status_code, 400)
+        self.assertEqual(self.client.post(f"{base}{first.id}/archive/", {"archived": False}, format="json").status_code, 200)
+        self.assertEqual(self.client.get(base + "?view=archived").data["count"], 0)
+        second.status = Order.Status.CANCELLED
+        second.save(update_fields=["status"])
+        self.assertEqual([row["id"] for row in self.client.get(base + "?view=unpaid").data["results"]], [first.id])
+        self.assertEqual([row["id"] for row in self.client.get(base + "?payment=cod_due").data["results"]], [first.id])
+        self.assertEqual(self.client.get("/api/v1/staff/payment-summary/").data["breakdown"]["cod_due"]["count"], 1)
+        self.assertEqual(self.client.get("/api/v1/staff/dashboard/").data["unpaid_orders"], 1)
+
     def test_inventory_rows_carry_category_and_filter_by_it(self):
         staff = get_user_model().objects.create_user("inventory_staff", password="secret", is_staff=True)
         self.client.force_authenticate(staff)
@@ -740,11 +842,77 @@ class StoreAPITests(TestCase):
         self.assertEqual(shipping("Tamil Nadu"), 0)
         self.assertEqual(shipping("Kerala"), 9900)
 
-    def test_scheduled_collection_discount_and_staff_preview(self):
-        collection = Collection.objects.create(slug="linen-edit", title="Linen edit", is_active=True)
-        collection.products.add(self.product)
+    def test_weight_bands_price_their_own_category(self):
+        """Filament is bought by the kilogram, so its delivery is priced by weight.
+
+        Pins the two rules that decide what a customer is charged: a band is fed by
+        its own category's weight, not the whole cart, and a weight no band covers
+        falls back to the flat rate instead of shipping free.
+        """
+        filament = Category.objects.create(name="Filament", slug="filament")
+        spool = Product.objects.create(slug="pla-black", name="PLA Black", category="Filament",
+                                       category_ref=filament, status="active")
+        Variant.objects.create(product=spool, sku="TX-PLA-BLK", price_paise=129900,
+                               stock_on_hand=20, weight_grams=1000)
+        ShippingWeightRate.objects.create(category=filament, min_grams=0, max_grams=2000, standard_fee_paise=5900)
+        ShippingWeightRate.objects.create(category=filament, min_grams=2000, max_grams=6000, standard_fee_paise=11900)
+
+        def ship(quantity):
+            response = self.client.post("/api/v1/checkout/quote/", {
+                "items": [{"productId": "pla-black", "option": "TX-PLA-BLK", "quantity": quantity}],
+                "pincode": "110001", "state": "Delhi",
+            }, format="json")
+            self.assertEqual(response.status_code, 200, response.data)
+            return response.data["shipping_paise"]
+
+        self.assertEqual(ship(1), 5900)    # 1 kg, first band
+        self.assertEqual(ship(2), 11900)   # 2 kg, second band: the boundary is exclusive below
+        self.assertEqual(ship(5), 11900)   # 5 kg, still the second band
+        # 7 kg is past every band, so the flat store rate applies rather than nothing.
+        self.assertEqual(ship(7), 9900)
+
+    def test_weight_priced_category_does_not_drag_in_the_rest_of_the_cart(self):
+        """A spool is not dearer to post because a shirt is in the basket too."""
+        filament = Category.objects.create(name="Filament", slug="filament")
+        spool = Product.objects.create(slug="pla-white", name="PLA White", category="Filament",
+                                       category_ref=filament, status="active")
+        Variant.objects.create(product=spool, sku="TX-PLA-WHT", price_paise=129900,
+                               stock_on_hand=20, weight_grams=1000)
+        ShippingWeightRate.objects.create(category=filament, min_grams=0, max_grams=2000, standard_fee_paise=5900)
+        # The shirt weighs nothing and has no bands, so it contributes the flat rate.
+        response = self.client.post("/api/v1/checkout/quote/", {
+            "items": [{"productId": "pla-white", "option": "TX-PLA-WHT", "quantity": 1},
+                      {"productId": "linen-shirt", "option": "M", "quantity": 1}],
+            "pincode": "110001", "state": "Delhi",
+        }, format="json")
+        self.assertEqual(response.status_code, 200, response.data)
+        # Dearest applicable rate carries the order: the flat 9900 beats the band's 5900.
+        self.assertEqual(response.data["shipping_paise"], 9900)
+
+    def test_overlapping_weight_bands_are_refused(self):
+        """Two bands claiming one weight would make the price depend on row order."""
+        filament = Category.objects.create(name="Filament", slug="filament")
+        staff = get_user_model().objects.create_user("rates_staff", password="secret", is_staff=True, is_superuser=True)
+        self.client.force_authenticate(staff)
+        first = self.client.post("/api/v1/staff/weight-rates/", {
+            "category": filament.id, "min_grams": 0, "max_grams": 2000, "standard_fee_paise": 5900}, format="json")
+        self.assertEqual(first.status_code, 201, first.data)
+        clash = self.client.post("/api/v1/staff/weight-rates/", {
+            "category": filament.id, "min_grams": 1000, "max_grams": 3000, "standard_fee_paise": 9900}, format="json")
+        self.assertEqual(clash.status_code, 400)
+        inverted = self.client.post("/api/v1/staff/weight-rates/", {
+            "category": filament.id, "min_grams": 5000, "max_grams": 4000, "standard_fee_paise": 9900}, format="json")
+        self.assertEqual(inverted.status_code, 400)
+        # A band that starts where the first one ends is fine, and "and over" closes the table.
+        ok = self.client.post("/api/v1/staff/weight-rates/", {
+            "category": filament.id, "min_grams": 2000, "max_grams": None, "standard_fee_paise": 14900}, format="json")
+        self.assertEqual(ok.status_code, 201, ok.data)
+
+    def test_scheduled_discount_and_staff_preview(self):
+        # Scoped to a product. It used to be scoped to a collection, which the
+        # store no longer has; what this test covers is the schedule and preview.
         future = Coupon.objects.create(code="LATER20", kind="percent", value=20, starts_at=timezone.now()+timedelta(days=1))
-        future.collections.add(collection)
+        future.products.add(self.product)
         cart = {"items": [{"productId": "linen-shirt", "option": "M", "quantity": 1}], "pincode": "600001", "coupon_code": "LATER20"}
         self.assertEqual(self.client.post("/api/v1/checkout/quote/", cart, format="json").status_code, 400)
         future.starts_at = timezone.now()-timedelta(minutes=1)
@@ -775,6 +943,8 @@ class StoreAPITests(TestCase):
         self.assertEqual(dashboard.status_code, 200)
         self.assertEqual(dashboard.data["total_orders"], 1)
         self.assertEqual(dashboard.data["total_customers"], 1)
+        self.assertEqual(dashboard.data["unpaid_orders"], 1)
+        self.assertEqual(dashboard.data["return_requests"], 0)
         order = Order.objects.first()
         self.assertEqual(self.client.get('/api/v1/staff/orders/?status=open').data['count'], 1)
         self.assertEqual(self.client.get('/api/v1/staff/orders/?search=600001').data['count'], 1)
@@ -795,6 +965,7 @@ class StoreAPITests(TestCase):
         self.assertContains(summary, "not a GST tax invoice")
         dashboard = self.client.get("/api/v1/staff/dashboard/")
         self.assertEqual(dashboard.data["total_sales_paise"], 309700)
+        self.assertEqual(dashboard.data["unpaid_orders"], 0)
         self.assertEqual(dashboard.data["previous_sales_paise"], 0)
         self.assertEqual(len(dashboard.data["revenue_chart"]), 30)
         # The Orders, Customers and Products cards each plot a daily series.
