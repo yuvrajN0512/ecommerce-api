@@ -25,7 +25,7 @@ from rest_framework.permissions import AllowAny, IsAdminUser
 from rest_framework.response import Response
 from rest_framework.throttling import AnonRateThrottle
 
-from .models import Category, Coupon, ShippingWeightRate, HomeBanner, NotificationEvent, Order, OrderItem, Product, ReturnRequest, StaffProfile, StockMovement, StoreSettings, Variant
+from .models import Category, Coupon, Customer, ShippingWeightRate, HomeBanner, NotificationEvent, Order, OrderItem, Product, ReturnRequest, StaffProfile, StockMovement, StoreSettings, Variant
 from .integrations import book_icarry_shipment, fetch_razorpay_order, fetch_razorpay_order_payments, fetch_razorpay_payment, refund_razorpay_payment, razorpay_keys, verify_payment_signature, verify_webhook_signature
 from .serializers import (AdminOrderSerializer, AdminWeightRateSerializer, AdminProductSerializer,
                           AdminSettingsSerializer, AdminVariantSerializer,
@@ -33,6 +33,7 @@ from .serializers import (AdminOrderSerializer, AdminWeightRateSerializer, Admin
                           PlaceOrderSerializer, PublicProductSerializer, PublicBannerSerializer, PublicCategorySerializer,
                           QuoteInputSerializer, StockAdjustmentSerializer)
 from .permissions import ALL_PERMISSIONS, CATALOGUE, ROLES, StaffPermission, permissions_for_user, require_permission
+from .customer_auth import current_customer, enforce_csrf
 from .services import Conflict, adjust_stock, change_order_status, mark_order_paid, place_order, quote, release_unpaid_order, queue_notification, restock_return, set_incoming, status_route
 
 
@@ -113,13 +114,21 @@ def checkout_quote(request):
 @api_view(["POST"])
 @permission_classes([AllowAny])
 def checkout_order(request):
+    # Signing in is required to buy. Checked before the payload is even read, so
+    # an unauthenticated caller cannot learn anything from the validation errors.
+    customer = current_customer(request)
+    if customer is None:
+        return Response({"detail": "Sign in with Google to place your order."},
+                        status=status.HTTP_401_UNAUTHORIZED)
+    if (reason := enforce_csrf(request)) is not None:
+        return Response({"detail": f"CSRF check failed: {reason}"}, status=status.HTTP_403_FORBIDDEN)
     serializer = PlaceOrderSerializer(data=request.data)
     serializer.is_valid(raise_exception=True)
     try:
         key = uuid.UUID(request.headers.get("Idempotency-Key", ""))
     except ValueError:
         raise ValidationError({"Idempotency-Key": "Send a UUID idempotency key."})
-    order, created = place_order(serializer.validated_data, key)
+    order, created = place_order(serializer.validated_data, key, customer=customer)
     checkout = {}
     if order.razorpay_order_id:
         public_key, _ = razorpay_keys()
@@ -217,6 +226,38 @@ def store_policies(request):
     })
 
 
+def customer_order_shape(order, return_request=None):
+    """One order, as a customer is allowed to see it.
+
+    Shared by the Track order lookup and the account history so the two cannot
+    drift. Deliberately excludes anything internal -- staff notes, costs, the
+    provider references -- because this is served to whoever holds the order
+    number or the account.
+    """
+    if return_request is None:
+        return_request = ReturnRequest.objects.filter(order=order).first()
+    return {
+        "number": order.number,
+        "created_at": order.created_at,
+        "status": order.status,
+        "payment_method": order.payment_method,
+        "payment_status": order.payment_status,
+        "total_paise": order.total_paise,
+        "shipping_paise": order.shipping_paise,
+        "courier": order.courier,
+        "tracking_number": order.tracking_number,
+        "tracking_url": order.tracking_url,
+        "city": order.city,
+        "state": order.state,
+        "pincode": order.pincode,
+        "items": [{"name": item.name, "option_one": item.option_one, "option_two": item.option_two,
+                   "quantity": item.quantity, "line_total_paise": item.line_total_paise}
+                  for item in order.items.all()],
+        "return_status": return_request.status if return_request else None,
+        "refund_status": return_request.refund_status if return_request else None,
+    }
+
+
 @api_view(["POST"])
 @permission_classes([AllowAny])
 @throttle_classes([GuestOrderThrottle])
@@ -228,23 +269,28 @@ def guest_order_lookup(request):
     order = Order.objects.prefetch_related("items").filter(number=number, mobile=mobile).first()
     if not order:
         raise ValidationError({"order": "No order was found for these details."})
-    return_request = ReturnRequest.objects.filter(order=order).first()
-    return Response({
-        "number": order.number,
-        "created_at": order.created_at,
-        "status": order.status,
-        "payment_method": order.payment_method,
-        "payment_status": order.payment_status,
-        "total_paise": order.total_paise,
-        "courier": order.courier,
-        "tracking_number": order.tracking_number,
-        "tracking_url": order.tracking_url,
-        "items": [{"name": item.name, "option_one": item.option_one, "option_two": item.option_two,
-                   "quantity": item.quantity, "line_total_paise": item.line_total_paise}
-                  for item in order.items.all()],
-        "return_status": return_request.status if return_request else None,
-        "refund_status": return_request.refund_status if return_request else None,
-    })
+    return Response(customer_order_shape(order))
+
+
+@api_view(["GET"])
+@permission_classes([AllowAny])
+def account_orders(request):
+    """The signed-in customer's own orders, newest first.
+
+    Scoped to `customer=`, never to the email or the mobile: matching on either
+    would hand somebody another person's order the moment a number was reused or
+    a Google address changed hands. Orders placed before sign-in existed have no
+    customer and so appear to nobody here, which is deliberate -- they stay on
+    the Track order page for whoever holds the number and mobile.
+    """
+    customer = current_customer(request)
+    if customer is None:
+        return Response({"detail": "Sign in to see your orders."}, status=status.HTTP_401_UNAUTHORIZED)
+    orders = (Order.objects.filter(customer=customer)
+              .prefetch_related("items", "return_request")
+              .order_by("-created_at", "-id")[:100])
+    returns = {r.order_id: r for r in ReturnRequest.objects.filter(order__customer=customer)}
+    return Response([customer_order_shape(order, returns.get(order.id)) for order in orders])
 
 
 @api_view(["POST"])

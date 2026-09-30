@@ -352,6 +352,35 @@ class StoreSettings(models.Model):
         return "3D Evolution store settings"
 
 
+class Customer(models.Model):
+    """A shopper who has signed in with Google through Firebase.
+
+    Identity is the Firebase UID, never the email: Google addresses can change,
+    and matching on one would let a changed address orphan somebody's history.
+
+    The mobile number is not part of signing in -- Google does not supply one --
+    so it stays blank until the first order asks for it, and is kept afterwards
+    to prefill the next checkout. Delivery and the WhatsApp notifications both
+    read the number recorded on the order itself, not this one, because an
+    address can be somebody else's.
+    """
+
+    firebase_uid = models.CharField(max_length=128, unique=True)
+    email = models.EmailField()
+    name = models.CharField(max_length=120, blank=True)
+    photo_url = models.URLField(blank=True)
+    # Last number this customer ordered to, for prefilling checkout.
+    mobile = models.CharField(max_length=10, blank=True, validators=[phone_validator])
+    created_at = models.DateTimeField(auto_now_add=True)
+    last_seen_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-last_seen_at", "id"]
+
+    def __str__(self):
+        return self.email or self.firebase_uid
+
+
 class Order(models.Model):
     class Status(models.TextChoices):
         PLACED = "placed", "Placed"
@@ -391,7 +420,16 @@ class Order(models.Model):
     number = models.CharField(max_length=24, unique=True, editable=False)
     idempotency_key = models.UUIDField(unique=True)
     request_hash = models.CharField(max_length=64)
+    # Null on the orders placed before sign-in was required. Those stay reachable
+    # in the admin and on the Track order page by number and mobile; they are not
+    # claimed retrospectively, so nobody inherits an order by reusing a number.
+    customer = models.ForeignKey("Customer", null=True, blank=True, related_name="orders", on_delete=models.PROTECT)
+    # The name on the delivery, which is not always the account holder's.
     guest_name = models.CharField(max_length=120)
+    # Where the order confirmation is emailed. Copied from the account at
+    # checkout rather than read through the relation, so a later change of
+    # Google address cannot rewrite where an old receipt was sent.
+    email = models.EmailField(blank=True)
     mobile = models.CharField(max_length=10, validators=[phone_validator])
     whatsapp_opt_in = models.BooleanField(default=False)
     whatsapp_opt_in_at = models.DateTimeField(null=True, blank=True)

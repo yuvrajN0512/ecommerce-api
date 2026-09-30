@@ -8,6 +8,7 @@ from rest_framework.routers import DefaultRouter
 
 from store import views
 from store import staff_auth
+from store import customer_auth
 
 router = DefaultRouter()
 router.register("products", views.StaffProductViewSet, basename="staff-products")
@@ -24,6 +25,12 @@ urlpatterns = [
     path("api/v1/staff/session/", staff_auth.session),
     path("api/v1/staff/login/", staff_auth.sign_in),
     path("api/v1/staff/logout/", staff_auth.sign_out),
+    # Customer sign-in. Separate from the staff session above: a shopper is a
+    # Customer row, not a Django user, and has no admin reach at all.
+    path("api/v1/account/session/", customer_auth.session),
+    path("api/v1/account/login/", customer_auth.sign_in),
+    path("api/v1/account/logout/", customer_auth.sign_out),
+    path("api/v1/account/orders/", views.account_orders),
     path("admin/", admin.site.urls),
     path("api/v1/products/", views.ProductList.as_view()),
     path("api/v1/products/<slug:slug>/", views.ProductDetail.as_view()),

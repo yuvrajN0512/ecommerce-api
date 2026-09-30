@@ -24,7 +24,7 @@ class Command(BaseCommand):
         if not 1 <= limit <= 100:
             raise ValueError("Limit must be from 1 to 100.")
         if options["requeue"]:
-            moved = NotificationEvent.objects.filter(status="review").update(status="pending", error="", updated_at=timezone.now())
+            moved = NotificationEvent.objects.filter(status="review", channel="whatsapp").update(status="pending", error="", updated_at=timezone.now())
             self.stdout.write(f"Requeued {moved} event(s) for another attempt.")
         if options["watch"]:
             interval = options["interval"]
@@ -44,7 +44,7 @@ class Command(BaseCommand):
         self._pass(limit, send=options["send"])
 
     def _pass(self, limit, send):
-        ids = list(NotificationEvent.objects.filter(status="pending", order__whatsapp_opt_in=True).order_by("created_at").values_list("id", flat=True)[:limit])
+        ids = list(NotificationEvent.objects.filter(status="pending", channel="whatsapp", order__whatsapp_opt_in=True).order_by("created_at").values_list("id", flat=True)[:limit])
         if send and not whatsapp_configured():
             # Sending now would park every queued message in review with no retry,
             # so the queue is left intact until Meta credentials are in place.

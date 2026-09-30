@@ -19,9 +19,10 @@ from django.test import override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
 
-from .services import change_order_status, restock_return, status_route
+from .customer_auth import SESSION_KEY as CUSTOMER_SESSION_KEY
+from .services import change_order_status, queue_notification, restock_return, status_route
 from .permissions import ALL_PERMISSIONS, ROLES
-from .models import Category, Coupon, ShippingWeightRate, NotificationEvent, Order, Product, ReturnRequest, StaffProfile, StockMovement, StoreSettings, Variant
+from .models import Category, Coupon, Customer, ShippingWeightRate, NotificationEvent, Order, Product, ReturnRequest, StaffProfile, StockMovement, StoreSettings, Variant
 from .integrations import book_icarry_shipment
 
 
@@ -32,7 +33,10 @@ class StoreAPITests(TestCase):
         response = self.client.patch(f"/api/v1/staff/products/{self.product.id}/",
                                      {"is_preorder": True}, format="json")
         self.assertEqual(response.status_code, 200, response.data)
+        # force_authenticate(None) clears the session along with the staff user,
+        # so the shopper signs in again before trying to buy.
         self.client.force_authenticate(None)
+        self._sign_in()
         self.variant.stock_on_hand = 0
         self.variant.save(update_fields=["stock_on_hand"])
         public = self.client.get("/api/v1/products/").data["results"][0]
@@ -53,6 +57,9 @@ class StoreAPITests(TestCase):
         self.variant = Variant.objects.create(product=self.product, sku="YV-LIN-M", option_one="M", option_two="Ivory", price_paise=149900, stock_on_hand=3)
         StoreSettings.objects.create(checkout_enabled=True, cod_enabled=True, tax_policy_confirmed=True, standard_shipping_fee_paise=9900)
         self.payload = {"items": [{"productId": "linen-shirt", "option": "M", "quantity": 2}], "pincode": "600001", "name": "Asha", "phone": "9876543210", "address": "12 Main Street", "city": "Chennai", "state": "Tamil Nadu", "payment_method": "cod", "whatsapp_opt_in": True}
+        # Ordering needs a signed-in customer, so that is the resting state here.
+        # The test that covers the gate signs out first.
+        self.customer = self._sign_in()
 
     def test_catalogue_and_quote(self):
         response = self.client.get("/api/v1/products/")
@@ -176,7 +183,10 @@ class StoreAPITests(TestCase):
         self.assertEqual(self.variant.available, 1)
         # Nothing physically moved, so nothing is written to the audit trail.
         self.assertEqual(StockMovement.objects.count(), 0)
-        self.assertEqual(list(NotificationEvent.objects.values_list("event_type", flat=True)), ["order_placed"])
+        # One event per channel now, so the order is announced once on each.
+        self.assertEqual(
+            sorted(NotificationEvent.objects.values_list("event_type", "channel")),
+            [("order_placed", "email"), ("order_placed", "whatsapp")])
         changed = {**self.payload, "name": "Other"}
         self.assertEqual(self.client.post("/api/v1/orders/", changed, format="json", HTTP_IDEMPOTENCY_KEY=key).status_code, 409)
 
@@ -221,7 +231,10 @@ class StoreAPITests(TestCase):
         response = self.client.post("/api/v1/orders/", payload, format="json", HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()))
         self.assertEqual(response.status_code, 201, response.data)
         self.assertFalse(Order.objects.get().whatsapp_opt_in)
-        self.assertEqual(NotificationEvent.objects.count(), 0)
+        # No WhatsApp message, but the emailed confirmation still goes out: the
+        # two are separate channels, and declining one does not decline the other.
+        self.assertEqual(NotificationEvent.objects.filter(channel="whatsapp").count(), 0)
+        self.assertEqual(NotificationEvent.objects.filter(channel="email").count(), 1)
 
     def test_stock_and_payment_gates(self):
         oversized = {**self.payload, "items": [{"productId": "linen-shirt", "option": "M", "quantity": 4}]}
@@ -252,7 +265,12 @@ class StoreAPITests(TestCase):
             self.assertEqual(verified.status_code, 200, verified.data)
             order.refresh_from_db()
             self.assertEqual(order.payment_status, "paid")
-            self.assertEqual(NotificationEvent.objects.filter(order=order, event_type="payment_received").count(), 1)
+            # Announced once per channel, and exactly once per channel: the
+            # webhook is retried by Razorpay, so duplicates here would mean
+            # duplicate messages to the customer.
+            self.assertEqual(
+                sorted(NotificationEvent.objects.filter(order=order, event_type="payment_received")
+                       .values_list("channel", flat=True)), ["email", "whatsapp"])
             self.assertEqual(self.client.post("/api/v1/payments/razorpay/verify/", payload, format="json").status_code, 200)
 
     @patch("store.views.book_icarry_shipment")
@@ -420,7 +438,7 @@ class StoreAPITests(TestCase):
     def test_mock_whatsapp_template_send_and_signed_status(self, urlopen):
         placed = self.client.post("/api/v1/orders/", self.payload, format="json", HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()))
         self.assertEqual(placed.status_code, 201)
-        event = NotificationEvent.objects.get(event_type="order_placed")
+        event = NotificationEvent.objects.get(event_type="order_placed", channel="whatsapp")
         with patch.dict("os.environ", {"WHATSAPP_GRAPH_VERSION": "v23.0", "WHATSAPP_PHONE_NUMBER_ID": "123456", "WHATSAPP_ACCESS_TOKEN": "mock-access", "WHATSAPP_TEMPLATE_ORDER_PLACED": "yuvii_order_placed", "WHATSAPP_APP_SECRET": "mock-app-secret", "WHATSAPP_VERIFY_TOKEN": "mock-verify"}):
             self.assertEqual(self.client.get("/api/v1/notifications/whatsapp/webhook/?hub.mode=subscribe&hub.verify_token=wrong&hub.challenge=abc").status_code, 403)
             challenge = self.client.get("/api/v1/notifications/whatsapp/webhook/?hub.mode=subscribe&hub.verify_token=mock-verify&hub.challenge=abc")
@@ -459,8 +477,11 @@ class StoreAPITests(TestCase):
     def test_uncertain_whatsapp_submission_requires_review(self, send, _configured):
         self.client.post("/api/v1/orders/", self.payload, format="json", HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()))
         call_command("send_whatsapp", send=True)
-        event = NotificationEvent.objects.get()
+        # The order queues an email event too; this test is about the WhatsApp one.
+        event = NotificationEvent.objects.get(channel="whatsapp")
         self.assertEqual(event.status, "review")
+        # The email is untouched by the WhatsApp worker, so it is still waiting.
+        self.assertEqual(NotificationEvent.objects.get(channel="email").status, "pending")
         call_command("send_whatsapp", send=True)
         self.assertEqual(send.call_count, 1)
 
@@ -907,6 +928,141 @@ class StoreAPITests(TestCase):
         ok = self.client.post("/api/v1/staff/weight-rates/", {
             "category": filament.id, "min_grams": 2000, "max_grams": None, "standard_fee_paise": 14900}, format="json")
         self.assertEqual(ok.status_code, 201, ok.data)
+
+    def test_an_order_needs_a_signed_in_customer(self):
+        """Buying without signing in is refused, and refused before validation.
+
+        The whole point of the change: an anonymous caller must not be able to
+        place an order, and must not learn anything about the payload either.
+        """
+        self._sign_out()
+        response = self.client.post("/api/v1/orders/", self.payload, format="json",
+                                    HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()))
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(Order.objects.count(), 0)
+        # A malformed payload gets the same answer, so nothing is leaked by probing.
+        broken = self.client.post("/api/v1/orders/", {"items": []}, format="json",
+                                  HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()))
+        self.assertEqual(broken.status_code, 401)
+
+    def _sign_in(self, uid="uid-asha", email="asha@example.com", name="Asha"):
+        """A signed-in customer, without reaching Firebase.
+
+        Only the token check is stubbed. Everything after it -- the Customer row,
+        the session, the order -- runs for real.
+        """
+        # get_or_create so a test may sign in again after force_authenticate(None)
+        # without colliding with the customer setUp already made.
+        customer, _ = Customer.objects.get_or_create(
+            firebase_uid=uid, defaults={"email": email, "name": name})
+        session = self.client.session
+        session[CUSTOMER_SESSION_KEY] = customer.pk
+        session.save()
+        return customer
+
+    def _sign_out(self):
+        session = self.client.session
+        session.pop(CUSTOMER_SESSION_KEY, None)
+        session.save()
+
+    def test_a_signed_in_customer_can_order_and_is_recorded_on_it(self):
+        customer = self.customer
+        response = self.client.post("/api/v1/orders/", self.payload, format="json",
+                                    HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()))
+        self.assertEqual(response.status_code, 201, response.data)
+        order = Order.objects.get()
+        self.assertEqual(order.customer_id, customer.pk)
+        # Copied onto the order, not read through the relation, so changing the
+        # Google address later cannot rewrite where this receipt was sent.
+        self.assertEqual(order.email, "asha@example.com")
+        # The number is remembered for the next checkout.
+        customer.refresh_from_db()
+        self.assertEqual(customer.mobile, self.payload["phone"])
+
+    def test_order_emails_are_queued_beside_whatsapp(self):
+        """The two channels are independent, on one queue."""
+        self.client.post("/api/v1/orders/", self.payload, format="json",
+                         HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()))
+        order = Order.objects.get()
+        channels = set(order.notifications.filter(event_type="order_placed").values_list("channel", flat=True))
+        self.assertEqual(channels, {"whatsapp", "email"})
+
+        # Declining WhatsApp still leaves the email, and vice versa.
+        Order.objects.filter(pk=order.pk).update(whatsapp_opt_in=False)
+        order.refresh_from_db()
+        order.notifications.all().delete()
+        queue_notification(order, "order_shipped")
+        self.assertEqual(
+            set(order.notifications.values_list("channel", flat=True)), {"email"})
+
+    def test_each_notification_worker_only_takes_its_own_channel(self):
+        """An email event must never be handed to the WhatsApp sender.
+
+        The WhatsApp worker filtered on status alone, so adding a second channel
+        to the same outbox would have had it trying to send emails over Meta.
+        """
+        self.client.post("/api/v1/orders/", self.payload, format="json",
+                         HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()))
+        order = Order.objects.get()
+        self.assertEqual(order.notifications.count(), 2)
+        whatsapp = NotificationEvent.objects.filter(status="pending", channel="whatsapp", order__whatsapp_opt_in=True)
+        email = NotificationEvent.objects.filter(status="pending", channel="email").exclude(order__email="")
+        self.assertEqual(list(whatsapp.values_list("channel", flat=True)), ["whatsapp"])
+        self.assertEqual(list(email.values_list("channel", flat=True)), ["email"])
+
+    def test_existing_orders_without_a_customer_are_left_alone(self):
+        """The orders placed before sign-in existed keep working.
+
+        They stay in the admin and remain findable by number and mobile; they are
+        not claimed by whoever signs in with a matching number.
+        """
+        legacy = Order.objects.create(
+            idempotency_key=uuid.uuid4(), request_hash="x", guest_name="Old Buyer",
+            mobile="9998887777", street_address="1 Old Road", city="Chennai",
+            state="Tamil Nadu", pincode="600001", payment_method="cod",
+            subtotal_paise=1000, discount_paise=0, shipping_paise=0, total_paise=1000)
+        self.assertIsNone(legacy.customer_id)
+        self.client.post("/api/v1/orders/", {**self.payload, "phone": "9998887777"},
+                         format="json", HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()))
+        legacy.refresh_from_db()
+        self.assertIsNone(legacy.customer_id)
+        lookup = self.client.post("/api/v1/orders/lookup/",
+                                  {"order_number": legacy.number, "mobile": "9998887777"}, format="json")
+        self.assertEqual(lookup.status_code, 200, lookup.data)
+
+    def test_account_history_shows_only_your_own_orders(self):
+        """The history is scoped to the account, not to a reused phone number.
+
+        Matching on mobile or email would hand somebody another person's order
+        the moment a number was recycled, so this pins the scoping.
+        """
+        self.client.post("/api/v1/orders/", self.payload, format="json",
+                         HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()))
+        mine = self.client.get("/api/v1/account/orders/")
+        self.assertEqual(mine.status_code, 200)
+        self.assertEqual(len(mine.data), 1)
+        self.assertEqual(mine.data[0]["number"], Order.objects.get().number)
+
+        # A different account, ordering to the very same mobile number, must not
+        # see the first customer's order.
+        self._sign_in(uid="uid-other", email="other@example.com", name="Other")
+        theirs = self.client.get("/api/v1/account/orders/")
+        self.assertEqual(theirs.status_code, 200)
+        self.assertEqual(theirs.data, [])
+
+        # And signed out, there is no history at all.
+        self._sign_out()
+        self.assertEqual(self.client.get("/api/v1/account/orders/").status_code, 401)
+
+    def test_account_history_never_carries_staff_only_detail(self):
+        """A customer sees their order, not the shop's notes about it."""
+        self.client.post("/api/v1/orders/", self.payload, format="json",
+                         HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()))
+        Order.objects.update(staff_note="Ring the bell twice")
+        row = self.client.get("/api/v1/account/orders/").data[0]
+        for leaked in ("staff_note", "idempotency_key", "request_hash", "email",
+                       "razorpay_order_id", "razorpay_payment_id", "icarry_shipment_id", "mobile"):
+            self.assertNotIn(leaked, row)
 
     def test_scheduled_discount_and_staff_preview(self):
         # Scoped to a product. It used to be scoped to a collection, which the

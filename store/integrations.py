@@ -133,3 +133,99 @@ def book_icarry_shipment(order, *, pickup_address_id, state_code, weight_grams, 
     if not isinstance(data, dict) or not data.get("shipment_id"):
         raise ProviderUnavailable("iCarry did not confirm the shipment booking.")
     return data
+
+
+# ---- Brevo transactional email -------------------------------------------
+# Order notifications go out by email as well as WhatsApp. The two are separate
+# channels on the same queue, so a failure on one never blocks the other.
+
+BREVO_ENDPOINT = "https://api.brevo.com/v3/smtp/email"
+
+EMAIL_SUBJECTS = {
+    "order_placed": "Your 3D Evolution order {number}",
+    "payment_received": "Payment received for order {number}",
+    "order_shipped": "Order {number} is on its way",
+    "order_delivered": "Order {number} has been delivered",
+    "order_cancelled": "Order {number} was cancelled",
+    "refund_processed": "Refund issued for order {number}",
+}
+
+
+def brevo_configured():
+    return bool(os.getenv("BREVO_API_KEY", "").strip())
+
+
+def _brevo_sender():
+    """Who the mail comes from.
+
+    Brevo rejects a sender address that has not been verified in the account, so
+    the address is configuration rather than a constant; the store name falls
+    back to the shop's own so a half-filled .env still sends something sensible.
+    """
+    return {
+        "email": os.getenv("BREVO_SENDER_EMAIL", "").strip(),
+        "name": os.getenv("BREVO_SENDER_NAME", "3D Evolution").strip(),
+    }
+
+
+def send_order_email(order, event_type):
+    """Send one order notification. Returns Brevo's message id.
+
+    Raises ProviderUnavailable when the API cannot be reached, which leaves the
+    event pending so the next pass retries it rather than losing it.
+    """
+    key = os.getenv("BREVO_API_KEY", "").strip()
+    sender = _brevo_sender()
+    if not key or not sender["email"]:
+        raise ProviderUnavailable()
+    subject = EMAIL_SUBJECTS.get(event_type, "About your 3D Evolution order {number}")
+    payload = {
+        "sender": sender,
+        "to": [{"email": order.email, "name": order.guest_name or None}],
+        "subject": subject.format(number=order.number),
+        "htmlContent": _order_email_html(order, event_type),
+    }
+    body = json.dumps(payload).encode()
+    headers = {"api-key": key, "content-type": "application/json", "accept": "application/json"}
+    return (_request(BREVO_ENDPOINT, body, headers) or {}).get("messageId", "")
+
+
+def _order_email_html(order, event_type):
+    """A plain, self-contained order email.
+
+    No external stylesheet and no images: mail clients strip both, and an order
+    confirmation has to be readable in the ones that strip the most.
+    """
+    lines = "".join(
+        f"<tr><td style='padding:6px 0'>{item.name}"
+        f"{' &middot; ' + item.option_label if item.option_label else ''}"
+        f" &times; {item.quantity}</td>"
+        f"<td style='padding:6px 0;text-align:right'>&#8377;{item.line_total_paise / 100:,.2f}</td></tr>"
+        for item in order.items.all()
+    )
+    headline = {
+        "order_placed": "Thank you for your order.",
+        "payment_received": "We have received your payment.",
+        "order_shipped": "Your order has been dispatched.",
+        "order_delivered": "Your order has been delivered.",
+        "order_cancelled": "Your order has been cancelled.",
+        "refund_processed": "Your refund has been issued.",
+    }.get(event_type, "An update on your order.")
+    tracking = (
+        f"<p>Tracking number: <strong>{order.tracking_number}</strong></p>"
+        if event_type == "order_shipped" and order.tracking_number else ""
+    )
+    return f"""<div style="font-family:Arial,Helvetica,sans-serif;color:#1a1a1a;max-width:560px">
+  <h1 style="font-size:20px;margin:0 0 6px">{headline}</h1>
+  <p style="margin:0 0 18px;color:#555">Order <strong>{order.number}</strong></p>
+  {tracking}
+  <table style="width:100%;border-collapse:collapse;font-size:14px">{lines}
+    <tr><td style="padding:10px 0;border-top:1px solid #ddd">Delivery</td>
+        <td style="padding:10px 0;border-top:1px solid #ddd;text-align:right">&#8377;{order.shipping_paise / 100:,.2f}</td></tr>
+    <tr><td style="padding:6px 0;font-weight:bold">Total</td>
+        <td style="padding:6px 0;text-align:right;font-weight:bold">&#8377;{order.total_paise / 100:,.2f}</td></tr>
+  </table>
+  <p style="margin:18px 0 0;color:#555;font-size:13px">
+    {order.street_address}, {order.city}, {order.state} {order.pincode}
+  </p>
+</div>"""

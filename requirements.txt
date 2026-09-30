@@ -5,6 +5,10 @@ django-cors-headers==4.9.0
 python-dotenv==1.2.3
 Pillow==12.3.0
 whitenoise==6.11.0
+# Verifies the Google sign-in token the browser gets from Firebase. Server-side
+# verification is the whole point: a client can claim any identity, so the token
+# is checked against Google's signing certificates before a customer is trusted.
+firebase-admin==6.6.0
 # gunicorn is the production server and is Linux-only; it is skipped on a
 # Windows development machine so `pip install -r requirements.txt` still works.
 gunicorn==23.0.0; sys_platform != "win32"

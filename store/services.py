@@ -20,8 +20,16 @@ class Conflict(APIException):
 
 
 def queue_notification(order, event_type):
+    """Queue one event per channel the order can actually be reached on.
+
+    The two are independent: a customer who declined WhatsApp still gets the
+    email, and an order with no address on it still gets the WhatsApp message.
+    The unique constraint on (order, event_type, channel) makes re-queuing safe.
+    """
     if order.whatsapp_opt_in:
         NotificationEvent.objects.get_or_create(order=order, event_type=event_type, channel="whatsapp")
+    if order.email:
+        NotificationEvent.objects.get_or_create(order=order, event_type=event_type, channel="email")
 
 
 def _lines(data, lock=False):
@@ -161,7 +169,7 @@ def quote(data, lock=False):
 
 
 @transaction.atomic
-def place_order(data, idempotency_key):
+def place_order(data, idempotency_key, customer=None):
     fingerprint = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
     previous = Order.objects.filter(idempotency_key=idempotency_key).first()
     if previous:
@@ -179,6 +187,10 @@ def place_order(data, idempotency_key):
     priced, lines = quote(data, lock=True)
     order = Order.objects.create(
         idempotency_key=idempotency_key, request_hash=fingerprint,
+        customer=customer,
+        # Copied, not read through the relation: a later change of Google address
+        # must not rewrite where an old receipt was sent.
+        email=customer.email if customer else "",
         guest_name=data["name"], mobile=data["phone"], street_address=data["address"],
         whatsapp_opt_in=data.get("whatsapp_opt_in", False),
         whatsapp_opt_in_at=timezone.now() if data.get("whatsapp_opt_in") else None,
@@ -204,6 +216,9 @@ def place_order(data, idempotency_key):
     if not is_cod:
         order.razorpay_order_id = create_razorpay_order(order)
         order.save(update_fields=["razorpay_order_id", "updated_at"])
+    if customer and customer.mobile != data["phone"]:
+        customer.mobile = data["phone"]
+        customer.save(update_fields=["mobile"])
     if is_cod:
         queue_notification(order, "order_placed")
     return order, True
