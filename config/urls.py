@@ -9,6 +9,7 @@ from rest_framework.routers import DefaultRouter
 from store import views
 from store import staff_auth
 from store import customer_auth
+from store.firebase_proxy import firebase_auth_handler
 
 router = DefaultRouter()
 router.register("products", views.StaffProductViewSet, basename="staff-products")
@@ -31,6 +32,11 @@ urlpatterns = [
     path("api/v1/account/login/", customer_auth.sign_in),
     path("api/v1/account/logout/", customer_auth.sign_out),
     path("api/v1/account/orders/", views.account_orders),
+    # Firebase's sign-in handler, served from this origin so it is not
+    # third-party to the storefront. Vite does the same in development; this is
+    # the production half. Must come before the frontend catch-all below, which
+    # would otherwise answer with the app shell.
+    re_path(r"^__/(?P<path>(?:auth|firebase)/.*)$", firebase_auth_handler),
     path("admin/", admin.site.urls),
     path("api/v1/products/", views.ProductList.as_view()),
     path("api/v1/products/<slug:slug>/", views.ProductDetail.as_view()),
