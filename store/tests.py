@@ -54,7 +54,11 @@ class StoreAPITests(TestCase):
         self.client = APIClient()
         self.product = Product.objects.create(slug="linen-shirt", name="Linen Shirt", category="Shirts", brand="Yuvii", status="active")
         self.variant = Variant.objects.create(product=self.product, sku="YV-LIN-M", option_one="M", option_two="Ivory", price_paise=149900, stock_on_hand=3)
-        StoreSettings.objects.create(checkout_enabled=True, cod_enabled=True, tax_policy_confirmed=True, standard_shipping_fee_paise=9900)
+        # The settings row is a singleton pinned to pk=1 and a data migration
+        # now seeds the storefront wording onto it, so it already exists here.
+        StoreSettings.objects.update_or_create(pk=1, defaults=dict(
+            checkout_enabled=True, cod_enabled=True, tax_policy_confirmed=True,
+            standard_shipping_fee_paise=9900))
         self.payload = {"items": [{"productId": "linen-shirt", "option": "M", "quantity": 2}], "pincode": "600001", "name": "Asha", "phone": "9876543210", "address": "12 Main Street", "city": "Chennai", "state": "Tamil Nadu", "payment_method": "cod", "whatsapp_opt_in": True}
         # Ordering needs a signed-in customer, so that is the resting state here.
         # The test that covers the gate signs out first.
