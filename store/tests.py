@@ -23,7 +23,6 @@ from .customer_auth import SESSION_KEY as CUSTOMER_SESSION_KEY
 from .services import change_order_status, queue_notification, restock_return, status_route
 from .permissions import ALL_PERMISSIONS, ROLES
 from .models import Category, Coupon, Customer, ShippingWeightRate, NotificationEvent, Order, Product, ReturnRequest, StaffProfile, StockMovement, StoreSettings, Variant
-from .integrations import book_icarry_shipment
 
 
 class StoreAPITests(TestCase):
@@ -273,47 +272,21 @@ class StoreAPITests(TestCase):
                        .values_list("channel", flat=True)), ["email", "whatsapp"])
             self.assertEqual(self.client.post("/api/v1/payments/razorpay/verify/", payload, format="json").status_code, 200)
 
-    @patch("store.views.book_icarry_shipment")
-    def test_icarry_booking_and_signed_status_callback(self, book):
-        order_response = self.client.post("/api/v1/orders/", self.payload, format="json", HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()))
-        order = Order.objects.get(public_id=order_response.data["order_id"])
-        staff = get_user_model().objects.create_user("shipping", password="secret", is_staff=True)
-        self.client.force_authenticate(staff)
-        self.client.post(f"/api/v1/staff/orders/{order.id}/transition/", {"status": "confirmed"}, format="json")
-        book.return_value = {"shipment_id": 789, "awb": "AWB123", "tracking_url": "https://www.icarry.in/track"}
-        with patch.dict("os.environ", {"ICARRY_PICKUP_ADDRESS_ID": "10", "ICARRY_CALLBACK_TOKEN": "callback-secret"}):
-            booked = self.client.post(f"/api/v1/staff/orders/{order.id}/book_icarry/", {"state_code": "TN", "weight_grams": 500, "length_cm": 20, "width_cm": 15, "height_cm": 5}, format="json")
-            self.assertEqual(booked.status_code, 200, booked.data)
-            self.assertEqual(book.call_count, 1)
-            self.client.force_authenticate(user=None)
-            callback = {"client_name": "icarry", "callback_type": "sync_status", "shipment_id": "789", "client_order_id": order.number, "status": 3, "token": "wrong"}
-            self.assertEqual(self.client.post("/api/v1/shipping/icarry/callback/", callback, format="json").status_code, 403)
-            callback["token"] = "callback-secret"
-            self.assertEqual(self.client.post("/api/v1/shipping/icarry/callback/", callback, format="json").status_code, 200)
-            order.refresh_from_db()
-            self.assertEqual(order.status, "shipped")
-            callback["status"] = 21
-            self.assertEqual(self.client.post("/api/v1/shipping/icarry/callback/", callback, format="json").status_code, 200)
-            order.refresh_from_db()
-            self.assertEqual(order.status, "delivered")
-
     def test_guest_return_request_and_cod_refund_record(self):
         order_response = self.client.post("/api/v1/orders/", self.payload, format="json", HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()))
         order = Order.objects.get(public_id=order_response.data["order_id"])
         order.status = Order.Status.DELIVERED
         order.save()
-        lookup = self.client.post("/api/v1/orders/lookup/", {"order_number": order.number.lower(), "mobile": order.mobile}, format="json")
-        self.assertEqual(lookup.status_code, 200, lookup.data)
-        self.assertEqual(lookup.data["number"], order.number)
-        self.assertEqual(lookup.data["items"][0]["name"], "Linen Shirt")
-        self.assertNotIn("street_address", lookup.data)
-        self.assertIsNone(lookup.data["return_status"])
-        self.assertEqual(self.client.post("/api/v1/orders/lookup/", {"order_number": order.number, "mobile": "9876543211"}, format="json").status_code, 400)
         form = {"order_number": order.number, "mobile": order.mobile, "reason": "Wrong size"}
         created = self.client.post("/api/v1/returns/request/", form, format="json")
         self.assertEqual(created.status_code, 201, created.data)
-        lookup = self.client.post("/api/v1/orders/lookup/", form, format="json")
-        self.assertEqual(lookup.data["return_status"], "requested")
+        # A mobile that does not match the order must not reach it.
+        self.assertEqual(self.client.post("/api/v1/returns/request/",
+                                          {**form, "mobile": "9876543211"}, format="json").status_code, 400)
+        status = self.client.post("/api/v1/returns/status/",
+                                  {"order_number": order.number, "mobile": order.mobile}, format="json")
+        self.assertEqual(status.status_code, 200, status.data)
+        self.assertEqual(status.data["status"], "requested")
         self.assertEqual(self.client.post("/api/v1/returns/request/", form, format="json").status_code, 200)
         item = ReturnRequest.objects.get()
         staff = get_user_model().objects.create_user("returns", password="secret", is_staff=True)
@@ -378,24 +351,6 @@ class StoreAPITests(TestCase):
             item.refresh_from_db()
             self.assertEqual(order.payment_status, "refunded")
             self.assertEqual(item.status, "refunded")
-
-    @patch("store.integrations._request")
-    @patch("store.integrations.icarry_login", return_value="mock-token")
-    def test_mock_icarry_booking_payload(self, login, request):
-        placed = self.client.post("/api/v1/orders/", self.payload, format="json", HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()))
-        self.assertEqual(placed.status_code, 201)
-        order = Order.objects.get()
-        request.return_value = {"shipment_id": 789, "awb": "AWB123", "tracking_url": "https://www.icarry.in/track"}
-        result = book_icarry_shipment(order, pickup_address_id=10, state_code="TN", weight_grams=500, length_cm=20, width_cm=15, height_cm=5)
-        self.assertEqual(result["shipment_id"], 789)
-        url, body, headers = request.call_args.args
-        self.assertIn("api_add_shipment_surface&api_token=mock-token", url)
-        fields = parse_qs(body.decode())
-        self.assertEqual(fields["pickup_address_id"], ["10"])
-        self.assertEqual(fields["parcel[type]"], ["COD"])
-        self.assertEqual(fields["parcel[value]"], ["3097.00"])
-        self.assertEqual(fields["consignee[pincode]"], ["600001"])
-        self.assertEqual(fields["parcel[weight][weight]"], ["500"])
 
     @patch("store.views.refund_razorpay_payment")
     @patch("store.views.fetch_razorpay_order_payments", return_value=[])
@@ -1026,9 +981,7 @@ class StoreAPITests(TestCase):
                          format="json", HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()))
         legacy.refresh_from_db()
         self.assertIsNone(legacy.customer_id)
-        lookup = self.client.post("/api/v1/orders/lookup/",
-                                  {"order_number": legacy.number, "mobile": "9998887777"}, format="json")
-        self.assertEqual(lookup.status_code, 200, lookup.data)
+        self.assertTrue(Order.objects.filter(number=legacy.number, customer__isnull=True).exists())
 
     def test_account_history_shows_only_your_own_orders(self):
         """The history is scoped to the account, not to a reused phone number.
@@ -1088,10 +1041,6 @@ class StoreAPITests(TestCase):
         self.assertEqual(payments.status_code, 200)
         self.assertEqual(payments.data["breakdown"]["cod_due"]["count"], 1)
         self.assertNotIn("key_secret", payments.data["razorpay"])
-        shipping = self.client.get("/api/v1/staff/shipping/?queue=ready")
-        self.assertEqual(shipping.status_code, 200)
-        self.assertFalse(shipping.data["provider"]["configured"])
-        self.assertNotIn("api_key", shipping.data["provider"])
         self.assertEqual(self.client.get('/api/v1/staff/products/?search=YV-LIN-M').data['count'], 1)
         self.assertEqual(self.client.get('/api/v1/staff/products/?category=Shirts&status=active').data['count'], 1)
         self.assertEqual(self.client.get('/api/v1/staff/products/?category=Invalid').data['count'], 0)

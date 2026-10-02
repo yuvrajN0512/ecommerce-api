@@ -18,6 +18,10 @@ router.register("orders", views.StaffOrderViewSet, basename="staff-orders")
 router.register("returns", views.StaffReturnViewSet, basename="staff-returns")
 router.register("categories", views.StaffCategoryViewSet, basename="staff-categories")
 router.register("coupons", views.StaffCouponViewSet, basename="staff-coupons")
+router.register("brands", views.StaffBrandViewSet, basename="staff-brands")
+router.register("blog", views.StaffBlogViewSet, basename="staff-blog")
+router.register("faqs", views.StaffFaqViewSet, basename="staff-faqs")
+router.register("enquiries", views.StaffEnquiryViewSet, basename="staff-enquiries")
 router.register("banners", views.StaffBannerViewSet, basename="staff-banners")
 router.register("weight-rates", views.StaffWeightRateViewSet, basename="staff-weight-rates")
 
@@ -41,19 +45,24 @@ urlpatterns = [
     path("api/v1/products/", views.ProductList.as_view()),
     path("api/v1/products/<slug:slug>/", views.ProductDetail.as_view()),
     path("api/v1/banners/", views.BannerList.as_view()),
+    path("api/v1/brands/", views.BrandList.as_view()),
+    path("api/v1/faqs/", views.FaqList.as_view()),
+    path("api/v1/blog/", views.BlogPostList.as_view()),
+    path("api/v1/blog/<slug:slug>/", views.BlogPostDetail.as_view()),
     path("api/v1/categories/", views.CategoryPageList.as_view()),
     path("api/v1/categories/<slug:slug>/", views.CategoryPageDetail.as_view()),
     path("api/v1/checkout/quote/", views.checkout_quote),
     path("api/v1/orders/", views.checkout_order),
+    path("api/v1/contact/", views.contact_message),
     path("api/v1/policies/", views.store_policies),
-    path("api/v1/orders/lookup/", views.guest_order_lookup),
     path("api/v1/payments/razorpay/verify/", views.verify_razorpay_payment),
     path("api/v1/payments/razorpay/webhook/", views.razorpay_webhook),
     path("api/v1/returns/request/", views.request_return),
     path("api/v1/returns/status/", views.return_status),
-    path("api/v1/shipping/icarry/callback/", views.icarry_callback),
     path("api/v1/notifications/whatsapp/webhook/", views.whatsapp_webhook),
     path("api/v1/staff/dashboard/", views.staff_dashboard),
+    path("api/v1/staff/faq-section/", views.faq_section),
+    path("api/v1/staff/blog-section/", views.blog_section),
     path("api/v1/staff/settings/", views.staff_settings),
     path("api/v1/staff/uploads/", views.staff_upload_image),
     path("api/v1/staff/permissions/", views.staff_permission_catalogue),
@@ -64,7 +73,6 @@ urlpatterns = [
     path("api/v1/staff/stock-history/", views.staff_stock_history),
     path("api/v1/staff/inventory-summary/", views.staff_inventory_summary),
     path("api/v1/staff/payment-summary/", views.staff_payment_summary),
-    path("api/v1/staff/shipping/", views.staff_shipping),
     path("api/v1/staff/return-summary/", views.staff_return_summary),
     path("api/v1/staff/", include(router.urls)),
 ]

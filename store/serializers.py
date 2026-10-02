@@ -3,7 +3,7 @@ from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.validators import URLValidator
 from rest_framework import serializers
 
-from .models import Category, Coupon, HomeBanner, Order, OrderItem, Product, ReturnRequest, ShippingWeightRate, StoreSettings, Variant
+from .models import BlogPost, Brand, Category, ContactMessage, Coupon, FaqEntry, HomeBanner, Order, OrderItem, Product, ReturnRequest, ShippingWeightRate, StoreSettings, Variant
 
 
 class PublicProductSerializer(serializers.ModelSerializer):
@@ -19,7 +19,7 @@ class PublicProductSerializer(serializers.ModelSerializer):
         model = Product
         fields = ["id", "name", "category", "brand", "price", "compare_at", "image", "gallery",
                   "options", "option_one_name", "option_two_name",
-                  "in_stock", "is_preorder", "featured", "show_in_latest", "tags", "description", "video_url"]
+                  "in_stock", "is_preorder", "featured", "show_in_latest", "tags", "description", "video_url", "show_in_affordable"]
 
     def get_price(self, product):
         prices = [v.price_paise for v in product.variants.all() if v.is_active]
@@ -194,8 +194,21 @@ class AdminProductSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Product
-        fields = ["id", "slug", "name", "category", "category_ref", "description", "brand", "tags", "seo_title", "seo_description", "color", "color_hex", "image", "image_url", "gallery_urls", "video_url", "option_one_name", "option_two_name", "status", "featured", "show_in_latest", "is_preorder", "variants", "created_at", "updated_at"]
+        fields = ["id", "slug", "name", "category", "category_ref", "description", "brand", "brand_ref", "tags", "seo_title", "seo_description", "color", "color_hex", "image", "image_url", "gallery_urls", "video_url", "option_one_name", "option_two_name", "status", "featured", "show_in_latest", "show_in_affordable", "is_preorder", "variants", "created_at", "updated_at"]
         read_only_fields = ["created_at", "updated_at"]
+
+    def validate(self, attrs):
+        """Keep the written brand in step with the chosen one.
+
+        `brand` is the text the storefront filters, searches and displays; the
+        editor now picks a `brand_ref` instead of typing it. Copying the name
+        across on save means neither can drift, and a product moved to another
+        maker does not keep the old name on the shelf. A product that still
+        carries only typed text is left exactly as it is.
+        """
+        if "brand_ref" in attrs:
+            attrs["brand"] = attrs["brand_ref"].name if attrs["brand_ref"] else ""
+        return attrs
 
 
 
@@ -236,7 +249,7 @@ class AdminWeightRateSerializer(serializers.ModelSerializer):
 class AdminSettingsSerializer(serializers.ModelSerializer):
     class Meta:
         model = StoreSettings
-        fields = ["checkout_enabled", "cod_enabled", "tax_policy_confirmed", "store_name", "standard_shipping_fee_paise", "home_state", "home_state_shipping_fee_paise", "free_shipping_threshold_paise", "contact_email", "contact_phone", "gst_number", "return_policy", "privacy_policy", "terms", "hidden_sections"]
+        fields = ["checkout_enabled", "cod_enabled", "tax_policy_confirmed", "store_name", "standard_shipping_fee_paise", "home_state", "home_state_shipping_fee_paise", "free_shipping_threshold_paise", "contact_email", "contact_phone", "gst_number", "footer_tagline", "store_address", "footer_payment_note", "faq_eyebrow", "faq_heading", "faq_intro", "faq_button_label", "faq_button_url", "blog_eyebrow", "blog_heading", "blog_intro", "blog_hero_url", "return_policy", "shipping_policy", "privacy_policy", "terms", "hidden_sections"]
 
 
 class StockAdjustmentSerializer(serializers.Serializer):
@@ -324,6 +337,103 @@ class AdminCategorySerializer(serializers.ModelSerializer):
                     raise serializers.ValidationError("A category cannot contain itself.")
                 cursor = cursor.parent
         return value
+
+
+class PublicBrandSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Brand
+        fields = ["name", "slug", "description", "logo_url", "ink", "wash", "match_family", "show_in_wall"]
+
+
+class AdminBrandSerializer(serializers.ModelSerializer):
+    logo_url = StoredMediaURLField()
+    # Annotated on the viewset's queryset, so the list costs one query rather
+    # than two per row, and matches what `destroy` refuses on.
+    product_count = serializers.IntegerField(read_only=True)
+
+    class Meta:
+        model = Brand
+        fields = "__all__"
+
+
+class ContactMessageSerializer(serializers.ModelSerializer):
+    """What the storefront's contact form may send.
+
+    Status and the staff note are the shop's side of the record, so they are
+    not on this serializer at all rather than merely read-only: a field absent
+    here cannot be set by a stranger even if the model gains a default later.
+    """
+
+    class Meta:
+        model = ContactMessage
+        fields = ["name", "mobile", "email", "subject", "message"]
+
+    def validate_name(self, value):
+        if not value.strip():
+            raise serializers.ValidationError("Tell us who to reply to.")
+        return value.strip()
+
+    def validate_message(self, value):
+        # A handful of characters is someone testing the form, not an enquiry
+        # the shop can act on.
+        if len(value.strip()) < 10:
+            raise serializers.ValidationError("Tell us a little more so we can answer properly.")
+        return value.strip()
+
+
+class AdminContactMessageSerializer(serializers.ModelSerializer):
+    subject_label = serializers.CharField(source="get_subject_display", read_only=True)
+
+    class Meta:
+        model = ContactMessage
+        fields = ["id", "name", "mobile", "email", "subject", "subject_label", "message",
+                  "status", "staff_note", "created_at", "updated_at"]
+        # The enquiry is what the sender wrote. Staff answer it, they do not edit it.
+        read_only_fields = ["name", "mobile", "email", "subject", "message", "created_at", "updated_at"]
+
+
+class PublicBlogPostSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = BlogPost
+        fields = ["title", "slug", "excerpt", "body", "image_url", "author", "tags",
+                  "seo_title", "seo_description", "published_at"]
+
+
+class AdminBlogPostSerializer(serializers.ModelSerializer):
+    image_url = StoredMediaURLField()
+
+    class Meta:
+        model = BlogPost
+        fields = "__all__"
+        read_only_fields = ["created_at", "updated_at"]
+
+    def validate_slug(self, value):
+        if not value.strip():
+            raise serializers.ValidationError("A post needs a handle for its address.")
+        return value.strip()
+
+
+class PublicFaqSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = FaqEntry
+        fields = ["question", "answer"]
+
+
+class AdminFaqSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = FaqEntry
+        fields = "__all__"
+        read_only_fields = ["created_at", "updated_at"]
+
+    def validate_question(self, value):
+        if not value.strip():
+            raise serializers.ValidationError("A question needs wording.")
+        return value.strip()
+
+    def validate_answer(self, value):
+        if not value.strip():
+            raise serializers.ValidationError("An unanswered question helps nobody.")
+        return value.strip()
 
 
 class AdminCouponSerializer(serializers.ModelSerializer):

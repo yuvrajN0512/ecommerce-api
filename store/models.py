@@ -6,6 +6,7 @@ from django.conf import settings
 from django.core.validators import MaxValueValidator, MinValueValidator, RegexValidator
 from django.db import models
 from django.db.models import F, Q
+from django.utils import timezone
 
 pin_validator = RegexValidator(r"^[0-9]{6}$", "Enter exactly six digits.")
 phone_validator = RegexValidator(r"^[0-9]{10}$", "Enter a 10-digit mobile number.")
@@ -38,6 +39,38 @@ class Category(models.Model):
         return f"{self.parent} / {self.name}" if self.parent else self.name
 
 
+class Brand(models.Model):
+    """A maker whose products the shop stocks.
+
+    `Product.brand` stays the written name so existing rows, the storefront's
+    brand filter and the search over brand text all keep working unchanged;
+    `brand_ref` is the record staff actually manage, exactly as `category` and
+    `category_ref` already pair up. The two are kept in step on save.
+    """
+
+    name = models.CharField(max_length=80, unique=True)
+    slug = models.SlugField(unique=True, max_length=90)
+    description = models.TextField(blank=True)
+    logo_url = models.URLField(blank=True)
+    # The brand wall paints this across the top of the tile and around its
+    # hover border; the tile itself stays white, because several logo files are
+    # JPEGs shot on white and a tinted panel would show as a box inside a card.
+    ink = models.CharField(max_length=7, blank=True, default="")
+    wash = models.CharField(max_length=7, blank=True, default="")
+    # The house brand is filed per material ("TinkerX PLA", "TinkerX PETG"), so
+    # one tile has to claim the whole family rather than only an exact hit.
+    match_family = models.BooleanField(default=True)
+    show_in_wall = models.BooleanField(default=True)
+    is_active = models.BooleanField(default=True)
+    sort_order = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        ordering = ["sort_order", "name"]
+
+    def __str__(self):
+        return self.name
+
+
 class Product(models.Model):
     class Status(models.TextChoices):
         DRAFT = "draft", "Draft"
@@ -52,6 +85,7 @@ class Product(models.Model):
     category_ref = models.ForeignKey(Category, null=True, blank=True, related_name="products", on_delete=models.PROTECT)
     description = models.TextField(blank=True)
     brand = models.CharField(max_length=80, blank=True)
+    brand_ref = models.ForeignKey(Brand, null=True, blank=True, related_name="products", on_delete=models.PROTECT)
     tags = models.JSONField(default=list, blank=True)
     seo_title = models.CharField(max_length=180, blank=True)
     seo_description = models.CharField(max_length=320, blank=True)
@@ -75,6 +109,11 @@ class Product(models.Model):
     # so the row is never empty on a store that has not chosen any.
     show_in_latest = models.BooleanField(default=False)
     is_preorder = models.BooleanField(default=False)
+    # Drives the homepage's "Printers under ₹50,000" shelf. That row used to be
+    # whatever printer happened to fall under the cap, with nothing the owner
+    # could set. With none of these ticked it still falls back to that, so the
+    # row is never empty on a store that has not chosen any.
+    show_in_affordable = models.BooleanField(default=False)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -299,7 +338,28 @@ class StoreSettings(models.Model):
     contact_email = models.EmailField(blank=True)
     contact_phone = models.CharField(max_length=20, blank=True)
     gst_number = models.CharField(max_length=20, blank=True)
+    # The footer's own words. They were written into the template, so changing
+    # a postal address or a payment line meant a developer and a deploy.
+    footer_tagline = models.CharField(max_length=200, blank=True)
+    store_address = models.TextField(blank=True)
+    footer_payment_note = models.CharField(max_length=200, blank=True)
+    # The wording around the homepage FAQ list. The questions themselves are
+    # FaqEntry rows; this is the heading and the invitation beside them.
+    faq_eyebrow = models.CharField(max_length=80, blank=True)
+    faq_heading = models.CharField(max_length=160, blank=True)
+    faq_intro = models.CharField(max_length=320, blank=True)
+    faq_button_label = models.CharField(max_length=60, blank=True)
+    faq_button_url = models.CharField(max_length=200, blank=True)
+    # The blog index's own wording and headline picture. The posts are
+    # BlogPost rows; this is the page they arrive on.
+    blog_eyebrow = models.CharField(max_length=80, blank=True)
+    blog_heading = models.CharField(max_length=160, blank=True)
+    blog_intro = models.CharField(max_length=320, blank=True)
+    blog_hero_url = models.URLField(blank=True)
     return_policy = models.TextField(blank=True)
+    # Delivery charges, dispatch times and what happens to a late or damaged
+    # parcel. Separate from the returns policy, which starts after it arrives.
+    shipping_policy = models.TextField(blank=True)
     privacy_policy = models.TextField(blank=True)
     terms = models.TextField(blank=True)
     # Dashboard sections the owner has switched off, by key. Storing what is
@@ -350,6 +410,114 @@ class StoreSettings(models.Model):
 
     def __str__(self):
         return "3D Evolution store settings"
+
+
+class BlogPost(models.Model):
+    """An article on the shop's blog.
+
+    Written in the admin and read on the storefront. The body uses the same
+    plain convention the policy pages do -- blank line between blocks, a block
+    opening with "## " is a heading -- so the owner needs no markup language
+    and the two screens behave the same way.
+    """
+
+    class Status(models.TextChoices):
+        DRAFT = "draft", "Draft"
+        PUBLISHED = "published", "Published"
+
+    title = models.CharField(max_length=180)
+    slug = models.SlugField(unique=True, max_length=200)
+    excerpt = models.CharField(max_length=320, blank=True)
+    body = models.TextField(blank=True)
+    image_url = models.URLField(blank=True)
+    author = models.CharField(max_length=120, blank=True)
+    tags = models.JSONField(default=list, blank=True)
+    seo_title = models.CharField(max_length=180, blank=True)
+    seo_description = models.CharField(max_length=320, blank=True)
+    status = models.CharField(max_length=10, choices=Status.choices, default=Status.DRAFT)
+    # Set the first time a post is published, and kept afterwards so editing a
+    # live post does not reorder the blog under a reader.
+    published_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-published_at", "-created_at", "id"]
+        indexes = [models.Index(fields=["status", "-published_at"])]
+
+    def __str__(self):
+        return self.title
+
+    def save(self, *args, **kwargs):
+        if self.status == self.Status.PUBLISHED and self.published_at is None:
+            self.published_at = timezone.now()
+        super().save(*args, **kwargs)
+
+
+class FaqEntry(models.Model):
+    """One question and answer in the homepage FAQ.
+
+    Rows rather than template text, because the questions people ask change
+    with the catalogue and the owner should not need a deploy to answer a new
+    one. Switching an entry off keeps it for later instead of losing the
+    wording.
+    """
+
+    question = models.CharField(max_length=200)
+    answer = models.TextField(max_length=1200)
+    is_active = models.BooleanField(default=True)
+    sort_order = models.PositiveIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["sort_order", "id"]
+        verbose_name_plural = "FAQ entries"
+
+    def __str__(self):
+        return self.question
+
+
+class ContactMessage(models.Model):
+    """An enquiry sent from the storefront's contact page.
+
+    Kept rather than emailed onward: a shop that answers from a shared inbox
+    loses track of what has been dealt with, and the owner asked for somewhere
+    to read these. Nothing here identifies a signed-in customer, because the
+    page is open to anyone -- the mobile number is how the shop replies, and is
+    the only contact detail required.
+    """
+
+    class Subject(models.TextChoices):
+        ORDER = "order", "An order"
+        PRODUCT = "product", "A product or stock"
+        SUPPORT = "support", "Technical support"
+        SERVICE = "service", "Printing or design service"
+        BULK = "bulk", "Bulk or institutional"
+        OTHER = "other", "Something else"
+
+    class Status(models.TextChoices):
+        NEW = "new", "New"
+        OPEN = "open", "In progress"
+        DONE = "done", "Answered"
+
+    name = models.CharField(max_length=120)
+    mobile = models.CharField(max_length=10, validators=[phone_validator])
+    email = models.EmailField(blank=True)
+    subject = models.CharField(max_length=12, choices=Subject.choices, default=Subject.OTHER)
+    message = models.TextField(max_length=2000)
+    status = models.CharField(max_length=8, choices=Status.choices, default=Status.NEW)
+    # What the shop did about it. Staff-only: it never reaches a public serializer.
+    staff_note = models.TextField(blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-created_at", "id"]
+        indexes = [models.Index(fields=["status", "-created_at"])]
+
+    def __str__(self):
+        return f"{self.name} ({self.get_subject_display()})"
 
 
 class Customer(models.Model):

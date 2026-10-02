@@ -25,13 +25,13 @@ from rest_framework.permissions import AllowAny, IsAdminUser
 from rest_framework.response import Response
 from rest_framework.throttling import AnonRateThrottle
 
-from .models import Category, Coupon, Customer, ShippingWeightRate, HomeBanner, NotificationEvent, Order, OrderItem, Product, ReturnRequest, StaffProfile, StockMovement, StoreSettings, Variant
-from .integrations import book_icarry_shipment, fetch_razorpay_order, fetch_razorpay_order_payments, fetch_razorpay_payment, refund_razorpay_payment, razorpay_keys, verify_payment_signature, verify_webhook_signature
+from .models import BlogPost, Brand, Category, ContactMessage, Coupon, FaqEntry, Customer, ShippingWeightRate, HomeBanner, NotificationEvent, Order, OrderItem, Product, ReturnRequest, StaffProfile, StockMovement, StoreSettings, Variant
+from .integrations import fetch_razorpay_order, fetch_razorpay_order_payments, fetch_razorpay_payment, refund_razorpay_payment, razorpay_keys, verify_payment_signature, verify_webhook_signature
 from .serializers import (AdminOrderSerializer, AdminWeightRateSerializer, AdminProductSerializer,
                           AdminSettingsSerializer, AdminVariantSerializer,
-                          AdminCategorySerializer, AdminCouponSerializer, AdminBannerSerializer, AdminReturnSerializer,
-                          PlaceOrderSerializer, PublicProductSerializer, PublicBannerSerializer, PublicCategorySerializer,
-                          QuoteInputSerializer, StockAdjustmentSerializer)
+                          AdminBlogPostSerializer, AdminBrandSerializer, AdminFaqSerializer, AdminCategorySerializer, AdminContactMessageSerializer, AdminCouponSerializer, AdminBannerSerializer, AdminReturnSerializer,
+                          PlaceOrderSerializer, PublicProductSerializer, PublicBannerSerializer, PublicBlogPostSerializer, PublicBrandSerializer, PublicFaqSerializer, PublicCategorySerializer,
+                          ContactMessageSerializer, QuoteInputSerializer, StockAdjustmentSerializer)
 from .permissions import ALL_PERMISSIONS, CATALOGUE, ROLES, StaffPermission, permissions_for_user, require_permission
 from .customer_auth import current_customer, enforce_csrf
 from .services import Conflict, adjust_stock, change_order_status, mark_order_paid, place_order, quote, release_unpaid_order, queue_notification, restock_return, set_incoming, status_route
@@ -100,6 +100,43 @@ class CategoryPageDetail(generics.RetrieveAPIView):
     serializer_class = PublicCategorySerializer
     lookup_field = "slug"
     queryset = Category.objects.filter(is_active=True).prefetch_related("products")
+
+
+class FaqList(generics.ListAPIView):
+    """The questions the owner has switched on, in their display order."""
+
+    permission_classes = [AllowAny]
+    serializer_class = PublicFaqSerializer
+    pagination_class = None
+    queryset = FaqEntry.objects.filter(is_active=True)
+
+
+class BlogPostList(generics.ListAPIView):
+    """Published posts, newest first. Drafts never leave the admin."""
+
+    permission_classes = [AllowAny]
+    serializer_class = PublicBlogPostSerializer
+    queryset = BlogPost.objects.filter(status=BlogPost.Status.PUBLISHED)
+
+
+class BlogPostDetail(generics.RetrieveAPIView):
+    permission_classes = [AllowAny]
+    serializer_class = PublicBlogPostSerializer
+    lookup_field = "slug"
+    queryset = BlogPost.objects.filter(status=BlogPost.Status.PUBLISHED)
+
+
+class BrandList(generics.ListAPIView):
+    """The makers the storefront's brand wall is built from.
+
+    Only brands the owner has left on the wall, so hiding one takes it off the
+    homepage without touching the products filed under it.
+    """
+
+    permission_classes = [AllowAny]
+    serializer_class = PublicBrandSerializer
+    pagination_class = None
+    queryset = Brand.objects.filter(is_active=True, show_in_wall=True)
 
 
 @api_view(["POST"])
@@ -206,6 +243,30 @@ class GuestOrderThrottle(AnonRateThrottle):
     rate = "30/hour"
 
 
+class ContactThrottle(AnonRateThrottle):
+    """A contact form is the one endpoint on this site a stranger can write to,
+    so it gets a budget of its own rather than sharing the anonymous one."""
+
+    scope = "contact"
+    rate = "10/hour"
+
+
+@api_view(["POST"])
+@permission_classes([AllowAny])
+@throttle_classes([ContactThrottle])
+def contact_message(request):
+    """Take an enquiry from the contact page.
+
+    The reply is the shop writing back, so nothing is promised here beyond
+    having received it: the response says it was recorded, and the admin's
+    Enquiries screen is where it is answered from.
+    """
+    serializer = ContactMessageSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    serializer.save()
+    return Response({"received": True}, status=201)
+
+
 @api_view(["GET"])
 @permission_classes([AllowAny])
 def store_policies(request):
@@ -222,7 +283,20 @@ def store_policies(request):
         "gst_number": settings.gst_number,
         "privacy_policy": settings.privacy_policy,
         "terms": settings.terms,
+        "footer_tagline": settings.footer_tagline,
+        "store_address": settings.store_address,
+        "footer_payment_note": settings.footer_payment_note,
+        "faq_eyebrow": settings.faq_eyebrow,
+        "faq_heading": settings.faq_heading,
+        "faq_intro": settings.faq_intro,
+        "faq_button_label": settings.faq_button_label,
+        "faq_button_url": settings.faq_button_url,
+        "blog_eyebrow": settings.blog_eyebrow,
+        "blog_heading": settings.blog_heading,
+        "blog_intro": settings.blog_intro,
+        "blog_hero_url": settings.blog_hero_url,
         "return_policy": settings.return_policy,
+        "shipping_policy": settings.shipping_policy,
     })
 
 
@@ -256,20 +330,6 @@ def customer_order_shape(order, return_request=None):
         "return_status": return_request.status if return_request else None,
         "refund_status": return_request.refund_status if return_request else None,
     }
-
-
-@api_view(["POST"])
-@permission_classes([AllowAny])
-@throttle_classes([GuestOrderThrottle])
-def guest_order_lookup(request):
-    number = str(request.data.get("order_number", "")).strip().upper()
-    mobile = str(request.data.get("mobile", "")).strip()
-    if not number or len(number) > 24 or not (len(mobile) == 10 and mobile.isdigit()):
-        raise ValidationError({"order": "Enter a valid order number and 10-digit mobile number."})
-    order = Order.objects.prefetch_related("items").filter(number=number, mobile=mobile).first()
-    if not order:
-        raise ValidationError({"order": "No order was found for these details."})
-    return Response(customer_order_shape(order))
 
 
 @api_view(["GET"])
@@ -317,33 +377,6 @@ def return_status(request):
     if not item:
         raise ValidationError({"order": "No return request was found for these details."})
     return Response({"request_id": item.id, "status": item.status, "refund_status": item.refund_status})
-
-
-@api_view(["POST"])
-@permission_classes([AllowAny])
-def icarry_callback(request):
-    expected = os.getenv("ICARRY_CALLBACK_TOKEN", "").strip()
-    received = str(request.data.get("token", ""))
-    if not expected or not hmac.compare_digest(expected, received) or request.data.get("client_name") != "icarry":
-        raise PermissionDenied("Invalid iCarry callback token.")
-    if request.data.get("callback_type") != "sync_status":
-        return Response({"received": True})
-    order = Order.objects.filter(icarry_shipment_id=str(request.data.get("shipment_id", "")), number=str(request.data.get("client_order_id", ""))).first()
-    if not order:
-        raise ValidationError({"shipment": "Unknown shipment."})
-    code = str(request.data.get("status", ""))
-    if code == "3" and order.status in {Order.Status.CONFIRMED, Order.Status.PROCESSING, Order.Status.PACKED}:
-        order.status = Order.Status.SHIPPED
-    elif code == "21" and order.status == Order.Status.SHIPPED:
-        order.status = Order.Status.DELIVERED
-    elif code == "23":
-        order.staff_note = "iCarry reported return to origin. Review manually."
-    else:
-        return Response({"received": True})
-    order.save(update_fields=["status", "staff_note", "updated_at"])
-    if order.status in {Order.Status.SHIPPED, Order.Status.DELIVERED}:
-        queue_notification(order, f"order_{order.status}")
-    return Response({"received": True})
 
 
 @api_view(["GET", "POST"])
@@ -394,7 +427,7 @@ def whatsapp_webhook(request):
     return Response({"received": True})
 
 
-UPLOAD_FOLDERS = {"products", "banners", "categories"}
+UPLOAD_FOLDERS = {"products", "banners", "categories", "brands", "blog"}
 UPLOAD_FORMATS = {"JPEG": "jpg", "PNG": "png", "WEBP": "webp"}
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024
 # A hero slide can be a short silent clip. Only the banner carries one, and the
@@ -409,7 +442,7 @@ VIDEO_SIGNATURES = {
     "webm": [(0, bytes.fromhex("1a45dfa3"))],
 }
 # Anyone who may edit something that carries a picture may upload one.
-UPLOAD_PERMISSIONS = {"products.edit", "categories.manage", "content.manage"}
+UPLOAD_PERMISSIONS = {"products.edit", "categories.manage", "brands.manage", "content.manage", "blog.manage"}
 
 
 def save_uploaded_image(file, folder):
@@ -480,6 +513,36 @@ class StaffProductViewSet(StaffModelViewSet):
     queryset = Product.objects.all().prefetch_related("variants")
     serializer_class = AdminProductSerializer
 
+    def destroy(self, request, *args, **kwargs):
+        """Delete a product outright, or say plainly why it cannot go.
+
+        Variant.product is PROTECT, so a plain delete would surface as a 500 on
+        every product that has ever had a size. A product nothing has happened
+        to -- one added by mistake -- should still be removable, so its own
+        variants go with it when none of them carries history. Anything that
+        has been sold or counted is refused and archived instead, because
+        deleting it would take an order line or a stock movement with it.
+        """
+        product = self.get_object()
+        variants = list(product.variants.all())
+        sold = OrderItem.objects.filter(variant__in=variants).count()
+        counted = StockMovement.objects.filter(variant__in=variants).count()
+        if sold or counted:
+            blockers = []
+            if sold:
+                blockers.append(f"{sold} order line{'s' if sold != 1 else ''}")
+            if counted:
+                blockers.append(f"{counted} stock movement{'s' if counted != 1 else ''}")
+            raise Conflict(
+                f"“{product.name}” is on {' and '.join(blockers)}, so deleting it would take that "
+                "history with it. Archive it instead to take it off the storefront."
+            )
+        with transaction.atomic():
+            for variant in variants:
+                variant.delete()
+            product.delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
     @action(detail=True, methods=["post"], url_path="upload-gallery")
     def upload_gallery(self, request, pk=None):
         product = self.get_object()
@@ -520,6 +583,28 @@ class StaffVariantViewSet(StaffModelViewSet):
     permission_classes = [StaffPermission]
     required_permission = "products.view"
     permission_map = {"list": "products.view", "retrieve": "products.view", "create": "products.edit", "update": "products.edit", "partial_update": "products.edit", "destroy": "products.edit", "adjust": "inventory.adjust"}
+
+    def destroy(self, request, *args, **kwargs):
+        """Refuse politely rather than raising ProtectedError.
+
+        OrderItem.variant and StockMovement.variant are both PROTECT, so a
+        variant that has been sold or counted cannot go without taking the
+        record with it. Deactivating it takes it off sale and keeps both.
+        """
+        variant = self.get_object()
+        sold = OrderItem.objects.filter(variant=variant).count()
+        counted = StockMovement.objects.filter(variant=variant).count()
+        if sold or counted:
+            blockers = []
+            if sold:
+                blockers.append(f"{sold} order line{'s' if sold != 1 else ''}")
+            if counted:
+                blockers.append(f"{counted} stock movement{'s' if counted != 1 else ''}")
+            raise Conflict(
+                f"“{variant.sku}” is on {' and '.join(blockers)}. "
+                "Switch it off instead of deleting it, so the record stays."
+            )
+        return super().destroy(request, *args, **kwargs)
     # `committed_units` is annotated rather than read per row: the inventory
     # screen lists 120 variants a page, and the property would run a query each.
     # `available_units` is annotated too so the stock filters below can sort and
@@ -575,6 +660,109 @@ class StaffVariantViewSet(StaffModelViewSet):
         return Response(self.get_serializer(self.get_queryset().get(pk=variant.pk)).data)
 
 
+class StaffEnquiryViewSet(StaffModelViewSet):
+    """Contact enquiries, and what the shop did about each one.
+
+    No `create`: an enquiry exists because somebody sent it. Staff move its
+    status and add a note; the message itself is read-only on the serializer.
+    """
+
+    http_method_names = ["get", "patch", "delete", "head", "options"]
+    permission_classes = [StaffPermission]
+    required_permission = "enquiries.manage"
+    permission_map = {"list": "enquiries.manage", "retrieve": "enquiries.manage",
+                      "partial_update": "enquiries.manage", "destroy": "enquiries.manage"}
+    queryset = ContactMessage.objects.all()
+    serializer_class = AdminContactMessageSerializer
+
+
+FAQ_SECTION_FIELDS = ("faq_eyebrow", "faq_heading", "faq_intro", "faq_button_label", "faq_button_url")
+BLOG_SECTION_FIELDS = ("blog_eyebrow", "blog_heading", "blog_intro", "blog_hero_url")
+
+
+@api_view(["GET", "PATCH"])
+@permission_classes([IsAdminUser])
+@require_permission("content.manage")
+def faq_section(request):
+    """The wording around the homepage FAQ list.
+
+    It lives on StoreSettings with everything else the storefront reads, but
+    it is edited beside the questions rather than under Settings, so it has an
+    endpoint carrying the same permission as the questions. Whoever may write
+    an answer may write the heading above it.
+    """
+    return _section_fields(request, FAQ_SECTION_FIELDS)
+
+
+@api_view(["GET", "PATCH"])
+@permission_classes([IsAdminUser])
+@require_permission("blog.manage")
+def blog_section(request):
+    """The wording and headline picture on the blog index, edited beside the
+    posts for the same reason, and behind the blog's own permission."""
+    return _section_fields(request, BLOG_SECTION_FIELDS)
+
+
+def _section_fields(request, fields):
+    """Read or write one group of storefront wording on the settings row."""
+    settings_row = StoreSettings.current()
+    if request.method == "PATCH":
+        for field in fields:
+            if field in request.data:
+                setattr(settings_row, field, str(request.data[field]).strip())
+        settings_row.save(update_fields=list(fields))
+    return Response({field: getattr(settings_row, field) for field in fields})
+
+
+class StaffFaqViewSet(StaffModelViewSet):
+    permission_classes = [StaffPermission]
+    required_permission = "content.manage"
+    permission_map = {key: "content.manage" for key in
+                      ("list", "retrieve", "create", "update", "partial_update", "destroy")}
+    queryset = FaqEntry.objects.all()
+    serializer_class = AdminFaqSerializer
+
+
+class StaffBlogViewSet(StaffModelViewSet):
+    permission_classes = [StaffPermission]
+    required_permission = "blog.manage"
+    permission_map = {"list": "blog.manage", "retrieve": "blog.manage", "create": "blog.manage",
+                      "update": "blog.manage", "partial_update": "blog.manage", "destroy": "blog.manage"}
+    queryset = BlogPost.objects.all()
+    serializer_class = AdminBlogPostSerializer
+
+
+class StaffBrandViewSet(StaffModelViewSet):
+    permission_classes = [StaffPermission]
+    required_permission = "products.view"
+    permission_map = {"list": "products.view", "retrieve": "products.view", "create": "brands.manage", "update": "brands.manage", "partial_update": "brands.manage", "destroy": "brands.manage"}
+    # The count the admin list shows, and the figure `destroy` below refuses on,
+    # so what the table reports and what blocks a delete agree.
+    # `annotate` with an aggregate drops Meta.ordering, which leaves the list
+    # paginating over an unordered queryset — rows can repeat or go missing
+    # between pages. The order is restated here rather than relied upon.
+    queryset = Brand.objects.all().annotate(
+        product_count=Count("products", distinct=True),
+    ).order_by("sort_order", "name")
+    serializer_class = AdminBrandSerializer
+
+    def destroy(self, request, *args, **kwargs):
+        """Refuse politely instead of raising ProtectedError.
+
+        Product.brand_ref is PROTECT, so deleting a maker that still has stock
+        filed under it would surface as a 500. Staff get a message naming what
+        points at it, and nothing is cascaded away behind them.
+        """
+        brand = self.get_object()
+        products = Product.objects.filter(brand_ref=brand).count()
+        if products:
+            raise Conflict(
+                f"“{brand.name}” still holds {products} product{'s' if products != 1 else ''}. "
+                "Move them to another brand first, or switch this one off instead of deleting it."
+            )
+        return super().destroy(request, *args, **kwargs)
+
+
 class StaffCategoryViewSet(StaffModelViewSet):
     permission_classes = [StaffPermission]
     required_permission = "products.view"
@@ -584,7 +772,7 @@ class StaffCategoryViewSet(StaffModelViewSet):
     queryset = Category.objects.all().annotate(
         product_count=Count("products", distinct=True),
         child_count=Count("children", distinct=True),
-    )
+    ).order_by("sort_order", "name")
     serializer_class = AdminCategorySerializer
 
     def destroy(self, request, *args, **kwargs):
@@ -658,7 +846,7 @@ def _reason(error):
 class StaffOrderViewSet(viewsets.ReadOnlyModelViewSet):
     permission_classes = [StaffPermission]
     required_permission = "orders.view"
-    permission_map = {"list": "orders.view", "retrieve": "orders.view", "create": "orders.edit", "update": "orders.edit", "partial_update": "orders.edit", "destroy": "orders.edit", "transition": "orders.edit", "bulk_transition": "orders.edit", "archive": "orders.edit", "note": "orders.edit", "bulk_capture": "orders.capture_payment", "record_manual_payment": "orders.capture_payment", "collect_cod": "orders.capture_payment", "review_payment": "orders.capture_payment", "close_unpaid": "orders.capture_payment", "book_icarry": "shipping.book", "ship_manually": "shipping.book", "invoice": "orders.print", "invoices": "orders.print"}
+    permission_map = {"list": "orders.view", "retrieve": "orders.view", "create": "orders.edit", "update": "orders.edit", "partial_update": "orders.edit", "destroy": "orders.edit", "transition": "orders.edit", "bulk_transition": "orders.edit", "archive": "orders.edit", "note": "orders.edit", "bulk_capture": "orders.capture_payment", "record_manual_payment": "orders.capture_payment", "collect_cod": "orders.capture_payment", "review_payment": "orders.capture_payment", "close_unpaid": "orders.capture_payment", "ship_manually": "shipping.book", "invoice": "orders.print", "invoices": "orders.print"}
     queryset = Order.objects.all().select_related("return_request").prefetch_related("items")
     serializer_class = AdminOrderSerializer
 
@@ -947,31 +1135,6 @@ class StaffOrderViewSet(viewsets.ReadOnlyModelViewSet):
             order = change_order_status(order.pk, Order.Status.SHIPPED, tracking_number=tracking_number)
         return Response(self.get_serializer(order).data)
 
-    @action(detail=True, methods=["post"])
-    @transaction.atomic
-    def book_icarry(self, request, pk=None):
-        order = Order.objects.select_for_update().get(pk=pk)
-        if order.icarry_shipment_id:
-            return Response(self.get_serializer(order).data)
-        if order.status not in {Order.Status.CONFIRMED, Order.Status.PROCESSING, Order.Status.PACKED}:
-            raise ValidationError({"status": "Confirm and prepare the order before booking shipping."})
-        if order.payment_method != Order.PaymentMethod.COD and order.payment_status != Order.PaymentStatus.PAID:
-            raise ValidationError({"payment": "Record the payment before booking shipping."})
-        try:
-            pickup = int(os.getenv("ICARRY_PICKUP_ADDRESS_ID", ""))
-            state_code = str(request.data["state_code"]).strip().upper()
-            measures = {name: int(request.data[name]) for name in ("weight_grams", "length_cm", "width_cm", "height_cm")}
-        except (ValueError, KeyError):
-            raise ValidationError({"parcel": "Provide an iCarry pickup address ID, two-letter state code, weight and dimensions."})
-        if len(state_code) != 2 or not state_code.isalpha() or any(value <= 0 for value in measures.values()):
-            raise ValidationError({"parcel": "State code, weight and dimensions must be valid positive values."})
-        result = book_icarry_shipment(order, pickup_address_id=pickup, state_code=state_code, **measures)
-        order.icarry_shipment_id = str(result["shipment_id"])
-        order.tracking_number = str(result.get("awb") or "")
-        order.tracking_url = str(result.get("tracking_url") or "")
-        order.save(update_fields=["icarry_shipment_id", "tracking_number", "tracking_url", "updated_at"])
-        return Response(self.get_serializer(order).data)
-
     @action(detail=True, methods=["get"])
     def invoice(self, request, pk=None):
         order = self.get_object()
@@ -1080,7 +1243,7 @@ def staff_members(request):
     return Response([_staff_row(person) for person in people])
 
 
-@api_view(["PATCH"])
+@api_view(["PATCH", "DELETE"])
 @permission_classes([IsAdminUser])
 @require_permission("staff.manage")
 def staff_member_detail(request, user_id):
@@ -1089,6 +1252,14 @@ def staff_member_detail(request, user_id):
         raise ValidationError({"permissions": "The store owner always keeps every permission."})
     if person == request.user:
         raise ValidationError({"permissions": "You cannot change your own permissions."})
+
+    if request.method == "DELETE":
+        # The account goes; the work it did does not. StockMovement.actor is
+        # SET_NULL, so every adjustment this person made keeps its figures and
+        # its date and simply stops naming them.
+        username = person.username
+        person.delete()
+        return Response({"removed": username}, status=status.HTTP_204_NO_CONTENT)
 
     role = str(request.data.get("role", "")).strip() or "custom"
     if role not in ROLES:
@@ -1251,39 +1422,6 @@ def staff_payment_summary(request):
             "masked_key_id": masked_key,
             "webhook_configured": bool(webhook_secret),
         },
-    })
-
-
-@api_view(["GET"])
-@permission_classes([IsAdminUser])
-@require_permission("shipping.book")
-def staff_shipping(request):
-    orders = Order.objects.prefetch_related("items")
-    eligible_payment = Q(payment_method=Order.PaymentMethod.COD) | Q(payment_status=Order.PaymentStatus.PAID)
-    ready = orders.filter(status__in=[Order.Status.CONFIRMED, Order.Status.PROCESSING, Order.Status.PACKED], icarry_shipment_id="").filter(eligible_payment)
-    booked = orders.exclude(icarry_shipment_id="").filter(status__in=[Order.Status.CONFIRMED, Order.Status.PROCESSING, Order.Status.PACKED])
-    in_transit = orders.filter(status=Order.Status.SHIPPED)
-    delivered = orders.filter(status=Order.Status.DELIVERED)
-    attention = orders.filter(Q(status=Order.Status.SHIPPED, tracking_number="") | Q(icarry_shipment_id__gt="", tracking_number=""))
-    queues = {"ready": ready, "booked": booked, "in_transit": in_transit, "delivered": delivered, "attention": attention}
-    queue = request.query_params.get("queue", "ready")
-    if queue == "all":
-        selected = orders.filter(status__in=[Order.Status.CONFIRMED, Order.Status.PROCESSING, Order.Status.PACKED, Order.Status.SHIPPED, Order.Status.DELIVERED])
-    elif queue in queues:
-        selected = queues[queue]
-    else:
-        raise ValidationError({"queue": "Choose all, ready, booked, in_transit, delivered or attention."})
-    term = request.query_params.get("search", "").strip()
-    if term:
-        selected = selected.filter(Q(number__icontains=term) | Q(guest_name__icontains=term) | Q(mobile__icontains=term) | Q(pincode__icontains=term) | Q(tracking_number__icontains=term))
-    username = os.getenv("ICARRY_USERNAME", "").strip()
-    api_key = os.getenv("ICARRY_API_KEY", "").strip()
-    pickup = os.getenv("ICARRY_PICKUP_ADDRESS_ID", "").strip()
-    callback = os.getenv("ICARRY_CALLBACK_TOKEN", "").strip()
-    return Response({
-        "summary": {name: queryset.count() for name, queryset in queues.items()},
-        "provider": {"configured": bool(username and api_key and pickup), "pickup_configured": bool(pickup), "callback_configured": bool(callback)},
-        "results": AdminOrderSerializer(selected[:100], many=True).data,
     })
 
 

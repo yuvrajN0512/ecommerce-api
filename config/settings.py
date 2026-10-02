@@ -143,7 +143,11 @@ REST_FRAMEWORK = {
     # 120/hour stays the default, so production is unchanged. Development can raise
     # it via DJANGO_ANON_THROTTLE in .env, because a single page load costs several
     # requests and testing otherwise exhausts the budget in minutes.
-    "DEFAULT_THROTTLE_RATES": {"anon": os.getenv("DJANGO_ANON_THROTTLE", "120/hour")},
+    # `contact` is the storefront enquiry form, which a stranger can write to.
+    "DEFAULT_THROTTLE_RATES": {
+        "anon": os.getenv("DJANGO_ANON_THROTTLE", "120/hour"),
+        "contact": os.getenv("DJANGO_CONTACT_THROTTLE", "10/hour"),
+    },
 }
 
 LANGUAGE_CODE = "en-in"

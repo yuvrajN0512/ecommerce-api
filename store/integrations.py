@@ -94,63 +94,6 @@ def verify_webhook_signature(raw_body, signature):
     return hmac.compare_digest(expected, signature)
 
 
-def icarry_login():
-    username = os.getenv("ICARRY_USERNAME", "").strip()
-    key = os.getenv("ICARRY_API_KEY", "").strip()
-    if not username or not key:
-        raise ProviderUnavailable("iCarry API credentials are not configured.")
-    data = _request("https://www.icarry.in/api_login", urlencode({"username": username, "key": key}).encode(), {"Content-Type": "application/x-www-form-urlencoded"})
-    if not isinstance(data, dict) or not data.get("api_token"):
-        raise ProviderUnavailable("iCarry authentication failed.")
-    return data["api_token"]
-
-
-def book_icarry_shipment(order, *, pickup_address_id, state_code, weight_grams, length_cm, width_cm, height_cm):
-    token = icarry_login()
-    fields = {
-        "pickup_address_id": pickup_address_id,
-        "client_order_id": order.number,
-        "consignee[name]": order.guest_name,
-        "consignee[mobile]": order.mobile,
-        "consignee[address]": order.street_address,
-        "consignee[city]": order.city,
-        "consignee[pincode]": order.pincode,
-        "consignee[state]": state_code,
-        "consignee[country_code]": "IN",
-        "parcel[type]": "COD" if order.payment_method == "cod" else "Prepaid",
-        "parcel[value]": f"{order.total_paise / 100:.2f}",
-        "parcel[currency]": "INR",
-        "parcel[contents]": ", ".join(item.name for item in order.items.all())[:255],
-        "parcel[weight][weight]": weight_grams,
-        "parcel[weight][unit]": "gm",
-        "parcel[dimensions][length]": length_cm,
-        "parcel[dimensions][breadth]": width_cm,
-        "parcel[dimensions][height]": height_cm,
-        "parcel[dimensions][unit]": "cm",
-    }
-    url = f"https://www.icarry.in/api_add_shipment_surface&api_token={token}"
-    data = _request(url, urlencode(fields).encode(), {"Content-Type": "application/x-www-form-urlencoded"})
-    if not isinstance(data, dict) or not data.get("shipment_id"):
-        raise ProviderUnavailable("iCarry did not confirm the shipment booking.")
-    return data
-
-
-# ---- Brevo transactional email -------------------------------------------
-# Order notifications go out by email as well as WhatsApp. The two are separate
-# channels on the same queue, so a failure on one never blocks the other.
-
-BREVO_ENDPOINT = "https://api.brevo.com/v3/smtp/email"
-
-EMAIL_SUBJECTS = {
-    "order_placed": "Your 3D Evolution order {number}",
-    "payment_received": "Payment received for order {number}",
-    "order_shipped": "Order {number} is on its way",
-    "order_delivered": "Order {number} has been delivered",
-    "order_cancelled": "Order {number} was cancelled",
-    "refund_processed": "Refund issued for order {number}",
-}
-
-
 def brevo_configured():
     return bool(os.getenv("BREVO_API_KEY", "").strip())
 

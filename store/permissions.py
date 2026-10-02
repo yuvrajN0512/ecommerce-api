@@ -24,15 +24,18 @@ CATALOGUE = [
         ("products.delete", "Archive products", "Remove products from sale."),
         ("inventory.adjust", "Adjust inventory", "Change stock on hand and record the reason."),
         ("categories.manage", "Manage categories", "Create and organise the category tree."),
+        ("brands.manage", "Manage brands", "Add makers, their logos and how they show on the storefront."),
     ]),
     ("customers", "Customers", [
         ("customers.view", "View customers", "See guest order history, spending and contact details."),
+        ("enquiries.manage", "Answer enquiries", "Read messages sent from the contact page and mark them answered."),
     ]),
     ("discounts", "Discounts", [
         ("discounts.manage", "Manage discounts", "Create, pause and delete discount codes."),
     ]),
     ("content", "Content", [
         ("content.manage", "Manage content", "Edit homepage banners and category landing pages."),
+        ("blog.manage", "Manage the blog", "Write, publish and remove blog posts."),
     ]),
     ("shipping", "Shipping and delivery", [
         ("shipping.book", "Book shipments", "Book couriers and record tracking numbers."),
@@ -51,8 +54,8 @@ ROLES = {
     "owner": ("Owner", "Everything, including staff and settings.", ALL_PERMISSIONS),
     "manager": ("Manager", "Runs the store day to day, without staff or store settings.", [
         "orders.view", "orders.edit", "orders.cancel", "orders.capture_payment", "orders.refund", "orders.print",
-        "products.view", "products.edit", "inventory.adjust", "categories.manage",
-        "customers.view", "discounts.manage", "content.manage", "shipping.book", "reports.view",
+        "products.view", "products.edit", "inventory.adjust", "categories.manage", "brands.manage",
+        "customers.view", "enquiries.manage", "discounts.manage", "content.manage", "blog.manage", "shipping.book", "reports.view",
     ]),
     "fulfilment": ("Fulfilment staff", "Prepares and ships orders. No money, no catalogue edits.", [
         "orders.view", "orders.edit", "orders.print", "products.view", "inventory.adjust", "shipping.book",
