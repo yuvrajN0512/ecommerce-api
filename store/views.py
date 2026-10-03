@@ -58,8 +58,6 @@ class ProductList(generics.ListAPIView):
             queryset = queryset.filter(category__iexact=category)
         if brand := self.request.query_params.get("brand"):
             queryset = queryset.filter(brand__iexact=brand)
-        if category := self.request.query_params.get("category"):
-            queryset = queryset.filter(category__iexact=category)
         if search := self.request.query_params.get("search"):
             queryset = queryset.filter(name__icontains=search)
         return queryset

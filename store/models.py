@@ -119,7 +119,11 @@ class Product(models.Model):
 
     class Meta:
         ordering = ["-created_at", "id"]
-        indexes = [models.Index(fields=["category", "status"]), models.Index(fields=["brand", "status"])]
+        indexes = [
+            models.Index(fields=["category", "status"]),
+            models.Index(fields=["brand", "status"]),
+            models.Index(fields=["status", "-created_at", "id"], name="store_product_list_idx"),
+        ]
 
     def __str__(self):
         return self.name

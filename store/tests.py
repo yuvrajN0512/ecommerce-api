@@ -5,7 +5,7 @@ import json
 from unittest.mock import patch
 from io import BytesIO
 from tempfile import TemporaryDirectory
-from datetime import timedelta
+from datetime import datetime, timedelta
 from urllib.parse import parse_qs
 
 from PIL import Image
@@ -481,7 +481,10 @@ class StoreAPITests(TestCase):
         self.assertEqual(self.client.get("/api/v1/staff/session/").status_code, 401)
         response = self.client.post("/api/v1/staff/login/", {"username": "owner", "password": "secret"}, format="json")
         self.assertEqual(response.status_code, 200)
-        self.assertTrue(self.client.get("/api/v1/staff/session/").json()["authenticated"])
+        expiry = datetime.fromisoformat(response.json()["expires_at"])
+        self.assertLessEqual(expiry - timezone.now(), timedelta(minutes=30))
+        self.assertGreater(expiry - timezone.now(), timedelta(minutes=29))
+        self.assertEqual(self.client.get("/api/v1/staff/session/").json()["expires_at"], response.json()["expires_at"])
         self.assertEqual(self.client.post("/api/v1/staff/logout/").status_code, 200)
 
     def test_staff_can_upload_gallery_photo(self):
