@@ -3,7 +3,7 @@ from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.validators import URLValidator
 from rest_framework import serializers
 
-from .models import BlogPost, Brand, Category, ContactMessage, Coupon, FaqEntry, HomeBanner, Order, OrderItem, Product, ReturnRequest, ShippingWeightRate, StoreSettings, Variant
+from .models import BlogPost, Brand, Category, ContactMessage, Coupon, FaqEntry, HomeBanner, Order, OrderItem, Product, ReturnRequest, ServicePage, ShippingWeightRate, StoreSettings, Variant
 
 
 class PublicProductSerializer(serializers.ModelSerializer):
@@ -467,4 +467,156 @@ class AdminBannerSerializer(serializers.ModelSerializer):
         image_url = attrs.get("image_url", getattr(self.instance, "image_url", ""))
         if not image and not image_url:
             raise serializers.ValidationError({"image_url": "Add an uploaded image or image URL before saving."})
+        return attrs
+
+
+def _media_url(value, field):
+    """Run one string through the same rule StoredMediaURLField applies.
+
+    The block pictures live inside a JSON list rather than in a model field, so
+    they cannot be a serializer field of their own. Routing them through the
+    field keeps one definition of what counts as an acceptable address: a path
+    under MEDIA_URL, a same-origin path, or a real http(s) link.
+    """
+    try:
+        return StoredMediaURLField().run_validation(value or "")
+    except serializers.ValidationError as error:
+        raise serializers.ValidationError({field: error.detail})
+
+
+def _lines(value, field, limit=12, length=240):
+    """A bullet list: strings, trimmed, blanks dropped."""
+    if value in (None, ""):
+        return []
+    if not isinstance(value, list):
+        raise serializers.ValidationError({field: "Send a list of lines."})
+    out = []
+    for item in value:
+        if not isinstance(item, str):
+            raise serializers.ValidationError({field: "Each line must be text."})
+        text = item.strip()
+        if not text:
+            continue
+        if len(text) > length:
+            raise serializers.ValidationError({field: f"Keep each line under {length} characters."})
+        out.append(text)
+    if len(out) > limit:
+        raise serializers.ValidationError({field: f"Up to {limit} lines."})
+    return out
+
+
+class PublicServicePageSerializer(serializers.ModelSerializer):
+    """One service or support page, shaped the way the storefront draws it.
+
+    The hero and the notes are nested rather than flat because that is how the
+    page reads them; keeping the shape here means the component needs no
+    translation step and a new field is added in one place.
+    """
+
+    path = serializers.CharField(read_only=True)
+    hero = serializers.SerializerMethodField()
+    notes = serializers.SerializerMethodField()
+
+    class Meta:
+        model = ServicePage
+        fields = ["menu", "slug", "path", "nav_label", "title", "eyebrow", "intro",
+                  "hero", "points", "blocks", "notes", "contact_heading", "contact_body",
+                  "seo_title", "seo_description"]
+
+    def get_hero(self, page):
+        return {"image": page.hero_image_url, "alt": page.hero_alt, "kicker": page.hero_kicker}
+
+    def get_notes(self, page):
+        return {"heading": page.notes_heading, "items": page.notes or []}
+
+
+class AdminServicePageSerializer(serializers.ModelSerializer):
+    hero_image_url = StoredMediaURLField()
+
+    class Meta:
+        model = ServicePage
+        fields = "__all__"
+        read_only_fields = ["created_at", "updated_at"]
+
+    def validate_slug(self, value):
+        text = (value or "").strip()
+        if not text:
+            raise serializers.ValidationError("A page needs a handle for its address.")
+        return text
+
+    def validate_title(self, value):
+        text = (value or "").strip()
+        if not text:
+            raise serializers.ValidationError("A page needs a title.")
+        return text
+
+    def validate_points(self, value):
+        return _lines(value, "points")
+
+    def validate_notes(self, value):
+        """The closing grid: a heading and a line or two, no picture."""
+        if value in (None, ""):
+            return []
+        if not isinstance(value, list):
+            raise serializers.ValidationError("Send a list of notes.")
+        if len(value) > 8:
+            raise serializers.ValidationError("Up to 8 notes.")
+        out = []
+        for note in value:
+            if not isinstance(note, dict):
+                raise serializers.ValidationError("Each note needs a heading and a body.")
+            heading = str(note.get("heading", "")).strip()
+            body = str(note.get("body", "")).strip()
+            if not heading and not body:
+                continue
+            if not heading:
+                raise serializers.ValidationError("Each note needs a heading.")
+            out.append({"heading": heading[:120], "body": body[:400]})
+        return out
+
+    def validate_blocks(self, value):
+        """The alternating photo-and-text rows down the page.
+
+        Unknown keys are dropped rather than stored: whatever the admin sends is
+        read straight back out to the storefront, so the stored shape is held to
+        exactly the five fields the page draws.
+        """
+        if value in (None, ""):
+            return []
+        if not isinstance(value, list):
+            raise serializers.ValidationError("Send a list of sections.")
+        if len(value) > 10:
+            raise serializers.ValidationError("Up to 10 sections on a page.")
+        out = []
+        for index, block in enumerate(value, start=1):
+            if not isinstance(block, dict):
+                raise serializers.ValidationError(f"Section {index} is not filled in.")
+            heading = str(block.get("heading", "")).strip()
+            body = str(block.get("body", "")).strip()
+            image = _media_url(block.get("image", ""), f"blocks[{index}].image")
+            if not heading and not body and not image:
+                continue
+            if not heading:
+                raise serializers.ValidationError(f"Section {index} needs a heading.")
+            out.append({
+                "heading": heading[:160],
+                "body": body[:1600],
+                "points": _lines(block.get("points"), f"blocks[{index}].points", limit=8),
+                "image": image,
+                "alt": str(block.get("alt", "")).strip()[:200],
+            })
+        return out
+
+    def validate(self, attrs):
+        """A published page has to be worth landing on.
+
+        Checked here rather than in the model so the admin can keep an unfinished
+        page as a draft indefinitely, and is only held to this on the way live.
+        """
+        status = attrs.get("status", getattr(self.instance, "status", ServicePage.Status.DRAFT))
+        if status == ServicePage.Status.PUBLISHED:
+            intro = attrs.get("intro", getattr(self.instance, "intro", ""))
+            if not (intro or "").strip():
+                raise serializers.ValidationError(
+                    {"intro": "A published page needs an intro line. Save it as a draft until it has one."})
         return attrs

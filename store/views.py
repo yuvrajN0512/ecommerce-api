@@ -25,11 +25,12 @@ from rest_framework.permissions import AllowAny, IsAdminUser
 from rest_framework.response import Response
 from rest_framework.throttling import AnonRateThrottle
 
-from .models import BlogPost, Brand, Category, ContactMessage, Coupon, FaqEntry, Customer, ShippingWeightRate, HomeBanner, NotificationEvent, Order, OrderItem, Product, ReturnRequest, StaffProfile, StockMovement, StoreSettings, Variant
+from .models import BlogPost, Brand, Category, ContactMessage, Coupon, FaqEntry, Customer, ShippingWeightRate, HomeBanner, NotificationEvent, Order, OrderItem, Product, ReturnRequest, ServicePage, StaffProfile, StockMovement, StoreSettings, Variant
 from .integrations import fetch_razorpay_order, fetch_razorpay_order_payments, fetch_razorpay_payment, refund_razorpay_payment, razorpay_keys, verify_payment_signature, verify_webhook_signature
 from .serializers import (AdminOrderSerializer, AdminWeightRateSerializer, AdminProductSerializer,
                           AdminSettingsSerializer, AdminVariantSerializer,
                           AdminBlogPostSerializer, AdminBrandSerializer, AdminFaqSerializer, AdminCategorySerializer, AdminContactMessageSerializer, AdminCouponSerializer, AdminBannerSerializer, AdminReturnSerializer,
+                          AdminServicePageSerializer, PublicServicePageSerializer,
                           PlaceOrderSerializer, PublicProductSerializer, PublicBannerSerializer, PublicBlogPostSerializer, PublicBrandSerializer, PublicFaqSerializer, PublicCategorySerializer,
                           ContactMessageSerializer, QuoteInputSerializer, StockAdjustmentSerializer)
 from .permissions import ALL_PERMISSIONS, CATALOGUE, ROLES, StaffPermission, permissions_for_user, require_permission
@@ -74,9 +75,10 @@ class ProductDetail(generics.RetrieveAPIView):
 class BannerList(generics.ListAPIView):
     """Published banners for one placement.
 
-    The admin has always offered two: the hero carousel and the promotional
-    strips that sit between the homepage sections. `?placement=` chooses, and
-    an unknown value falls back to the hero rather than returning everything.
+    Three of them: the offer strip above the hero, the hero carousel itself, and
+    the promotional strips that sit between the homepage sections. `?placement=`
+    chooses, and an unknown value falls back to the hero rather than returning
+    everything.
     """
 
     permission_classes = [AllowAny]
@@ -124,6 +126,22 @@ class BlogPostDetail(generics.RetrieveAPIView):
     serializer_class = PublicBlogPostSerializer
     lookup_field = "slug"
     queryset = BlogPost.objects.filter(status=BlogPost.Status.PUBLISHED)
+
+
+class ServicePageList(generics.ListAPIView):
+    """The published service and support pages, in menu order.
+
+    One unpaginated response, used twice over: the header builds the Services
+    and Support menus from it and the page itself reads its content out of it,
+    so a visitor pays for one request rather than one per page. There are a
+    handful of these pages, written by the owner, so the whole set is cheaper
+    to send than a round trip per navigation.
+    """
+
+    permission_classes = [AllowAny]
+    serializer_class = PublicServicePageSerializer
+    pagination_class = None
+    queryset = ServicePage.objects.filter(status=ServicePage.Status.PUBLISHED)
 
 
 class BrandList(generics.ListAPIView):
@@ -427,7 +445,7 @@ def whatsapp_webhook(request):
     return Response({"received": True})
 
 
-UPLOAD_FOLDERS = {"products", "banners", "categories", "brands", "blog"}
+UPLOAD_FOLDERS = {"products", "banners", "categories", "brands", "blog", "pages"}
 UPLOAD_FORMATS = {"JPEG": "jpg", "PNG": "png", "WEBP": "webp"}
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024
 # A hero slide can be a short silent clip. Only the banner carries one, and the
@@ -730,6 +748,22 @@ class StaffBlogViewSet(StaffModelViewSet):
                       "update": "blog.manage", "partial_update": "blog.manage", "destroy": "blog.manage"}
     queryset = BlogPost.objects.all()
     serializer_class = AdminBlogPostSerializer
+
+
+class StaffServicePageViewSet(StaffModelViewSet):
+    """The service and support pages, drafts included.
+
+    Guarded by content.manage, the same permission that covers the homepage
+    banners and the category landing pages: this is the same job, on the same
+    screen group.
+    """
+
+    permission_classes = [StaffPermission]
+    required_permission = "content.manage"
+    permission_map = {"list": "content.manage", "retrieve": "content.manage", "create": "content.manage",
+                      "update": "content.manage", "partial_update": "content.manage", "destroy": "content.manage"}
+    queryset = ServicePage.objects.all()
+    serializer_class = AdminServicePageSerializer
 
 
 class StaffBrandViewSet(StaffModelViewSet):

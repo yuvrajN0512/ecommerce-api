@@ -725,6 +725,10 @@ class Coupon(models.Model):
 
 class HomeBanner(models.Model):
     class Placement(models.TextChoices):
+        # The thin rotating strip above the hero, for whatever offer is running.
+        # Its own placement rather than a hero slide: it sits above the hero, is
+        # read in a glance rather than browsed, and the two rotate separately.
+        OFFER = "offer", "Offer strip (above the hero)"
         HERO = "hero", "Hero carousel"
         PROMO = "promo", "Promotional banner"
 
@@ -764,3 +768,70 @@ class HomeBanner(models.Model):
 
     def __str__(self):
         return self.title
+
+
+class ServicePage(models.Model):
+    """One of the service and support pages behind the storefront's right menu.
+
+    Rows rather than a constant in the frontend, because what the shop offers
+    changes faster than its code: the owner writes a page, publishes it, and the
+    navigation picks it up with no deploy.
+
+    The photo-and-text blocks, the bullet lists and the closing notes are JSON
+    rather than child tables. A page is only ever read whole and written whole
+    from one editor, so separate rows would buy joins and an ordering column and
+    nothing the admin actually uses. `blocks`, `points` and `notes` are shaped by
+    the serializer, which is where a malformed payload is refused.
+    """
+
+    class Menu(models.TextChoices):
+        SERVICES = "services", "Services"
+        SUPPORT = "support", "Support"
+
+    class Status(models.TextChoices):
+        DRAFT = "draft", "Draft"
+        PUBLISHED = "published", "Published"
+
+    menu = models.CharField(max_length=10, choices=Menu.choices, default=Menu.SERVICES)
+    slug = models.SlugField(max_length=80)
+    # What the navigation shows. The full title is usually too long for a menu,
+    # so "3D printing service" hangs under Services as "3D Print".
+    nav_label = models.CharField(max_length=40, blank=True)
+    title = models.CharField(max_length=160)
+    eyebrow = models.CharField(max_length=40, blank=True)
+    intro = models.CharField(max_length=320, blank=True)
+    # A plain CharField, not URLField: the admin's upload endpoint hands back a
+    # stored path (`/media/pages/x.jpg`), which a URL validator refuses. The
+    # serializer's StoredMediaURLField accepts a path under MEDIA_URL or a real
+    # http(s) address and rejects everything else, so the check lives there.
+    hero_image_url = models.CharField(max_length=500, blank=True)
+    hero_alt = models.CharField(max_length=200, blank=True)
+    hero_kicker = models.CharField(max_length=200, blank=True)
+    points = models.JSONField(default=list, blank=True)
+    blocks = models.JSONField(default=list, blank=True)
+    notes_heading = models.CharField(max_length=160, blank=True)
+    notes = models.JSONField(default=list, blank=True)
+    # The closing "talk to us" block. Only the wording lives here: the address,
+    # email and phone under it come from StoreSettings, so moving premises is one
+    # edit under Settings rather than one per page.
+    contact_heading = models.CharField(max_length=160, blank=True)
+    contact_body = models.CharField(max_length=320, blank=True)
+    seo_title = models.CharField(max_length=180, blank=True)
+    seo_description = models.CharField(max_length=320, blank=True)
+    status = models.CharField(max_length=10, choices=Status.choices, default=Status.DRAFT)
+    sort_order = models.PositiveIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["menu", "sort_order", "id"]
+        # The address is the menu and the slug together, so /services/design and
+        # /support/design could coexist; only a repeat within one menu collides.
+        constraints = [models.UniqueConstraint(fields=["menu", "slug"], name="unique_service_page_path")]
+
+    def __str__(self):
+        return self.title
+
+    @property
+    def path(self):
+        return f"/{self.menu}/{self.slug}"

@@ -20,6 +20,7 @@ router.register("categories", views.StaffCategoryViewSet, basename="staff-catego
 router.register("coupons", views.StaffCouponViewSet, basename="staff-coupons")
 router.register("brands", views.StaffBrandViewSet, basename="staff-brands")
 router.register("blog", views.StaffBlogViewSet, basename="staff-blog")
+router.register("pages", views.StaffServicePageViewSet, basename="staff-pages")
 router.register("faqs", views.StaffFaqViewSet, basename="staff-faqs")
 router.register("enquiries", views.StaffEnquiryViewSet, basename="staff-enquiries")
 router.register("banners", views.StaffBannerViewSet, basename="staff-banners")
@@ -47,6 +48,7 @@ urlpatterns = [
     path("api/v1/banners/", views.BannerList.as_view()),
     path("api/v1/brands/", views.BrandList.as_view()),
     path("api/v1/faqs/", views.FaqList.as_view()),
+    path("api/v1/pages/", views.ServicePageList.as_view()),
     path("api/v1/blog/", views.BlogPostList.as_view()),
     path("api/v1/blog/<slug:slug>/", views.BlogPostDetail.as_view()),
     path("api/v1/categories/", views.CategoryPageList.as_view()),

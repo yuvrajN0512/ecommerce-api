@@ -34,7 +34,7 @@ CATALOGUE = [
         ("discounts.manage", "Manage discounts", "Create, pause and delete discount codes."),
     ]),
     ("content", "Content", [
-        ("content.manage", "Manage content", "Edit homepage banners and category landing pages."),
+        ("content.manage", "Manage content", "Edit homepage banners, category landing pages, and the service and support pages."),
         ("blog.manage", "Manage the blog", "Write, publish and remove blog posts."),
     ]),
     ("shipping", "Shipping and delivery", [
