@@ -249,7 +249,7 @@ class AdminWeightRateSerializer(serializers.ModelSerializer):
 class AdminSettingsSerializer(serializers.ModelSerializer):
     class Meta:
         model = StoreSettings
-        fields = ["checkout_enabled", "cod_enabled", "tax_policy_confirmed", "store_name", "standard_shipping_fee_paise", "home_state", "home_state_shipping_fee_paise", "free_shipping_threshold_paise", "contact_email", "contact_phone", "gst_number", "footer_tagline", "store_address", "footer_payment_note", "faq_eyebrow", "faq_heading", "faq_intro", "faq_button_label", "faq_button_url", "blog_eyebrow", "blog_heading", "blog_intro", "blog_hero_url", "return_policy", "shipping_policy", "privacy_policy", "terms", "hidden_sections"]
+        fields = ["checkout_enabled", "cod_enabled", "tax_policy_confirmed", "store_name", "standard_shipping_fee_paise", "home_state", "home_state_shipping_fee_paise", "free_shipping_threshold_paise", "contact_email", "contact_phone", "whatsapp_number", "whatsapp_message", "map_url", "gst_number", "footer_tagline", "store_address", "footer_payment_note", "faq_eyebrow", "faq_heading", "faq_intro", "faq_button_label", "faq_button_url", "blog_eyebrow", "blog_heading", "blog_intro", "blog_hero_url", "return_policy", "shipping_policy", "privacy_policy", "terms", "hidden_sections"]
 
 
 class StockAdjustmentSerializer(serializers.Serializer):
@@ -463,9 +463,10 @@ class AdminBannerSerializer(serializers.ModelSerializer):
         fields = "__all__"
 
     def validate(self, attrs):
+        placement = attrs.get("placement", getattr(self.instance, "placement", HomeBanner.Placement.HERO))
         image = attrs.get("image", getattr(self.instance, "image", None))
         image_url = attrs.get("image_url", getattr(self.instance, "image_url", ""))
-        if not image and not image_url:
+        if placement != HomeBanner.Placement.OFFER and not image and not image_url:
             raise serializers.ValidationError({"image_url": "Add an uploaded image or image URL before saving."})
         return attrs
 
@@ -521,6 +522,7 @@ class PublicServicePageSerializer(serializers.ModelSerializer):
         model = ServicePage
         fields = ["menu", "slug", "path", "nav_label", "title", "eyebrow", "intro",
                   "hero", "points", "blocks", "notes", "contact_heading", "contact_body",
+                  "contact_email", "contact_phone", "contact_address", "contact_map_url",
                   "seo_title", "seo_description"]
 
     def get_hero(self, page):

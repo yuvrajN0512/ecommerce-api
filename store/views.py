@@ -298,6 +298,11 @@ def store_policies(request):
         "store_name": settings.store_name,
         "contact_email": settings.contact_email,
         "contact_phone": settings.contact_phone,
+        # Falls back to the published number, so turning the button on is one
+        # field rather than two for a shop that answers chat on the same line.
+        "whatsapp_number": settings.whatsapp_number or settings.contact_phone,
+        "whatsapp_message": settings.whatsapp_message,
+        "map_url": settings.map_url,
         "gst_number": settings.gst_number,
         "privacy_policy": settings.privacy_policy,
         "terms": settings.terms,
@@ -321,10 +326,8 @@ def store_policies(request):
 def customer_order_shape(order, return_request=None):
     """One order, as a customer is allowed to see it.
 
-    Shared by the Track order lookup and the account history so the two cannot
-    drift. Deliberately excludes anything internal -- staff notes, costs, the
-    provider references -- because this is served to whoever holds the order
-    number or the account.
+    Deliberately excludes staff notes, provider references and courier tracking
+    details from the customer's order history.
     """
     if return_request is None:
         return_request = ReturnRequest.objects.filter(order=order).first()
@@ -336,9 +339,6 @@ def customer_order_shape(order, return_request=None):
         "payment_status": order.payment_status,
         "total_paise": order.total_paise,
         "shipping_paise": order.shipping_paise,
-        "courier": order.courier,
-        "tracking_number": order.tracking_number,
-        "tracking_url": order.tracking_url,
         "city": order.city,
         "state": order.state,
         "pincode": order.pincode,
@@ -358,8 +358,7 @@ def account_orders(request):
     Scoped to `customer=`, never to the email or the mobile: matching on either
     would hand somebody another person's order the moment a number was reused or
     a Google address changed hands. Orders placed before sign-in existed have no
-    customer and so appear to nobody here, which is deliberate -- they stay on
-    the Track order page for whoever holds the number and mobile.
+    customer and so appear to nobody here; customers can ask support about them.
     """
     customer = current_customer(request)
     if customer is None:

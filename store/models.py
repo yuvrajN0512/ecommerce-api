@@ -337,6 +337,17 @@ class StoreSettings(models.Model):
     free_shipping_threshold_paise = models.PositiveIntegerField(default=0)
     contact_email = models.EmailField(blank=True)
     contact_phone = models.CharField(max_length=20, blank=True)
+    # The number the storefront's WhatsApp button opens a chat with. Separate
+    # from contact_phone because a landline cannot take one, and the shop may
+    # answer chat on a different handset from the one it publishes. Blank falls
+    # back to contact_phone, and if that is blank too the button is not drawn.
+    whatsapp_number = models.CharField(max_length=20, blank=True)
+    # What the chat is pre-filled with, so a visitor does not open an empty
+    # thread and have to explain where they came from.
+    whatsapp_message = models.CharField(max_length=200, blank=True)
+    # Where "Visit" points: a Google Maps link, so the address is something a
+    # visitor can open rather than copy out. Blank leaves it as plain text.
+    map_url = models.URLField(max_length=500, blank=True)
     gst_number = models.CharField(max_length=20, blank=True)
     # The footer's own words. They were written into the template, so changing
     # a postal address or a payment line meant a developer and a deploy.
@@ -787,6 +798,8 @@ class ServicePage(models.Model):
     class Menu(models.TextChoices):
         SERVICES = "services", "Services"
         SUPPORT = "support", "Support"
+        # Not a menu with pages behind it: one page, reached from a plain link.
+        ABOUT = "about", "About us"
 
     class Status(models.TextChoices):
         DRAFT = "draft", "Draft"
@@ -816,6 +829,14 @@ class ServicePage(models.Model):
     # edit under Settings rather than one per page.
     contact_heading = models.CharField(max_length=160, blank=True)
     contact_body = models.CharField(max_length=320, blank=True)
+    # Where this page's enquiries should go. Services and support are answered
+    # by different people on different numbers, so these belong to the page
+    # rather than to the shop. Each falls back to the StoreSettings value when
+    # left blank, so a page that has no desk of its own needs nothing filled in.
+    contact_email = models.EmailField(blank=True)
+    contact_phone = models.CharField(max_length=20, blank=True)
+    contact_address = models.TextField(blank=True)
+    contact_map_url = models.URLField(max_length=500, blank=True)
     seo_title = models.CharField(max_length=180, blank=True)
     seo_description = models.CharField(max_length=320, blank=True)
     status = models.CharField(max_length=10, choices=Status.choices, default=Status.DRAFT)
@@ -834,4 +855,9 @@ class ServicePage(models.Model):
 
     @property
     def path(self):
+        # About is a single page rather than a menu of them, so it answers on
+        # /about rather than /about/<slug>: the address people already type and
+        # the one the footer and the nav have always pointed at.
+        if self.menu == self.Menu.ABOUT:
+            return "/about"
         return f"/{self.menu}/{self.slug}"

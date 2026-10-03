@@ -22,10 +22,30 @@ from rest_framework.test import APIClient
 from .customer_auth import SESSION_KEY as CUSTOMER_SESSION_KEY
 from .services import change_order_status, queue_notification, restock_return, status_route
 from .permissions import ALL_PERMISSIONS, ROLES
-from .models import Category, Coupon, Customer, ShippingWeightRate, NotificationEvent, Order, Product, ReturnRequest, StaffProfile, StockMovement, StoreSettings, Variant
+from .models import Category, Coupon, Customer, HomeBanner, ShippingWeightRate, NotificationEvent, Order, Product, ReturnRequest, StaffProfile, StockMovement, StoreSettings, Variant
 
 
 class StoreAPITests(TestCase):
+    def test_offer_strip_saves_without_an_image(self):
+        owner = get_user_model().objects.create_superuser("strip-owner", password="test-only-password")
+        self.client.force_authenticate(owner)
+        offer = self.client.post("/api/v1/staff/banners/", {
+            "placement": "offer", "title": "Free delivery", "subtitle": "Across India",
+            "is_active": True,
+        }, format="json")
+        self.assertEqual(offer.status_code, 201, offer.data)
+        self.assertFalse(HomeBanner.objects.get(pk=offer.data["id"]).image_url)
+        self.client.force_authenticate(None)
+        public = self.client.get("/api/v1/banners/?placement=offer")
+        self.assertEqual(public.status_code, 200)
+        self.assertEqual(public.data["results"][0]["title"], "Free delivery")
+
+        self.client.force_authenticate(owner)
+        hero = self.client.post("/api/v1/staff/banners/", {
+            "placement": "hero", "title": "Hero without artwork",
+        }, format="json")
+        self.assertEqual(hero.status_code, 400)
+
     def test_preorder_badge_is_editable_without_bypassing_stock(self):
         owner = get_user_model().objects.create_superuser("badge-owner", password="test-only-password")
         self.client.force_authenticate(owner)
