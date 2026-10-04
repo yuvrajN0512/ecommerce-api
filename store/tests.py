@@ -21,6 +21,7 @@ from rest_framework.test import APIClient
 
 from .customer_auth import SESSION_KEY as CUSTOMER_SESSION_KEY
 from .services import change_order_status, queue_notification, restock_return, status_route
+from .subcategories import seed_existing_subcategories
 from .permissions import ALL_PERMISSIONS, ROLES
 from .models import Category, Coupon, Customer, HomeBanner, ShippingWeightRate, NotificationEvent, Order, Product, ReturnRequest, StaffProfile, StockMovement, StoreSettings, Variant
 
@@ -106,6 +107,37 @@ class StoreAPITests(TestCase):
         self.assertEqual(page.status_code, 200)
         self.assertEqual(page.data["headline"], "Made for bright days")
         self.assertEqual(page.data["products"], ["linen-shirt"])
+
+    def test_storefront_brand_subcategory_is_managed_without_moving_products(self):
+        parent = Category.objects.create(name="Shirts", slug="shirts", is_active=True)
+        child = Category.objects.create(name="Yuvii", slug="shirts-yuvii", parent=parent,
+                                        brand_filter="Yuvii", is_active=True)
+        self.product.category_ref = parent
+        self.product.save(update_fields=["category_ref", "updated_at"])
+
+        public = self.client.get(f"/api/v1/categories/{child.slug}/")
+        self.assertEqual(public.status_code, 200)
+        self.assertEqual(public.data["parent"], parent.id)
+        self.assertEqual(public.data["products"], [self.product.slug])
+
+        owner = get_user_model().objects.create_superuser("category-owner", password="test-only-password")
+        self.client.force_authenticate(owner)
+        admin = self.client.get("/api/v1/staff/categories/")
+        row = next(item for item in admin.data["results"] if item["id"] == child.id)
+        self.assertEqual(row["product_count"], 1)
+        self.assertEqual(self.product.category_ref_id, parent.id)
+
+    def test_existing_brand_subcategories_seed_only_once(self):
+        parent = Category.objects.create(name="Shirts", slug="shirts", is_active=True)
+        self.product.category_ref = parent
+        self.product.save(update_fields=["category_ref", "updated_at"])
+        seed_existing_subcategories(Category, Product)
+        seed_existing_subcategories(Category, Product)
+        child = Category.objects.get(parent=parent, name="Yuvii")
+        self.assertEqual(child.brand_filter, "Yuvii")
+        self.assertEqual(Category.objects.filter(parent=parent).count(), 1)
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.category_ref_id, parent.id)
 
     def test_inventory_states_follow_the_order_lifecycle(self):
         """On hand, committed and available across place -> ship -> return.

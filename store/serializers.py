@@ -1,6 +1,7 @@
 from django.conf import settings
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.validators import URLValidator
+from django.db.models import Q
 from rest_framework import serializers
 
 from .models import BlogPost, Brand, Category, ContactMessage, Coupon, FaqEntry, HomeBanner, Order, OrderItem, Product, ReturnRequest, ServicePage, ShippingWeightRate, StoreSettings, Variant
@@ -136,9 +137,15 @@ class PublicCategorySerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Category
-        fields = ["name", "slug", "description", "headline", "image_url", "eyebrow", "seo_title", "seo_description", "show_in_navigation", "products"]
+        fields = ["id", "name", "slug", "parent", "brand_filter", "description", "headline", "image_url", "eyebrow", "seo_title", "seo_description", "show_in_navigation", "products"]
 
     def get_products(self, category):
+        if category.parent_id and category.brand_filter:
+            return list(
+                Product.objects.filter(status=Product.Status.ACTIVE)
+                .filter(Q(category_ref=category) | Q(category_ref_id=category.parent_id, brand=category.brand_filter))
+                .values_list("slug", flat=True)
+            )
         return list(category.products.filter(status=Product.Status.ACTIVE).values_list("slug", flat=True))
 
 

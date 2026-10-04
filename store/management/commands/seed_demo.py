@@ -12,7 +12,8 @@ store settings. It deliberately holds no orders, customers or accounts.
 from django.core.management import call_command
 from django.core.management.base import BaseCommand
 
-from store.models import Product
+from store.models import Category, Product
+from store.subcategories import seed_existing_subcategories
 
 
 class Command(BaseCommand):
@@ -31,4 +32,5 @@ class Command(BaseCommand):
             self.stdout.write(f"Catalogue already has {existing} products; leaving it alone.")
             return
         call_command("loaddata", "demo_catalogue", verbosity=0)
+        seed_existing_subcategories(Category, Product)
         self.stdout.write(self.style.SUCCESS(f"Loaded the catalogue: {Product.objects.count()} products."))

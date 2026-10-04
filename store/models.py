@@ -16,6 +16,9 @@ class Category(models.Model):
     name = models.CharField(max_length=100)
     slug = models.SlugField(unique=True)
     parent = models.ForeignKey("self", null=True, blank=True, related_name="children", on_delete=models.PROTECT)
+    # Existing storefront submenu entries are brand/material slices of a parent
+    # range. Keep the product's category assignment intact (shipping uses it).
+    brand_filter = models.CharField(max_length=100, blank=True, default="")
     description = models.TextField(blank=True)
     headline = models.CharField(max_length=180, blank=True)
     image_url = models.URLField(blank=True)

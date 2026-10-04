@@ -8,7 +8,7 @@ from PIL import Image, UnidentifiedImageError
 from datetime import datetime, time, timedelta
 from html import escape
 
-from django.db.models import Count, F, Max, Min, Q, Sum, Value
+from django.db.models import Case, Count, F, IntegerField, Max, Min, OuterRef, Q, Subquery, Sum, Value, When
 from django.db import transaction
 from django.core.files.storage import default_storage
 from django.db.models.functions import Coalesce, Greatest, TruncDate
@@ -800,9 +800,18 @@ class StaffCategoryViewSet(StaffModelViewSet):
     permission_map = {"list": "products.view", "retrieve": "products.view", "create": "categories.manage", "update": "categories.manage", "partial_update": "categories.manage", "destroy": "categories.manage"}
     # The counts the admin list shows, and the same two figures `destroy` below
     # refuses on, so what the table reports and what blocks a delete agree.
+    brand_products = Product.objects.filter(
+        category_ref_id=OuterRef("parent_id"), brand=OuterRef("brand_filter")
+    ).order_by().values("category_ref_id").annotate(total=Count("pk")).values("total")[:1]
     queryset = Category.objects.all().annotate(
-        product_count=Count("products", distinct=True),
+        direct_product_count=Count("products", distinct=True),
         child_count=Count("children", distinct=True),
+    ).annotate(
+        product_count=Case(
+            When(brand_filter="", then=F("direct_product_count")),
+            default=F("direct_product_count") + Coalesce(Subquery(brand_products), Value(0)),
+            output_field=IntegerField(),
+        ),
     ).order_by("sort_order", "name")
     serializer_class = AdminCategorySerializer
 
