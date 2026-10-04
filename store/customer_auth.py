@@ -1,6 +1,6 @@
-"""Customer sign-in, backed by Firebase Google sign-in.
+"""Customer sign-in, backed by Firebase Authentication.
 
-The browser signs in with Google through Firebase and receives an ID token. That
+The browser signs in through Firebase and receives an ID token. That
 token is sent here once and verified against Google's signing certificates: a
 client can claim any identity it likes, so nothing about the customer is trusted
 until the signature, audience, issuer and expiry all check out.
@@ -139,7 +139,7 @@ def sign_in(request):
     except (ValueError, TypeError):
         return JsonResponse({"detail": "Invalid request."}, status=400)
     if not token:
-        return JsonResponse({"detail": "Sign in with Google to continue."}, status=400)
+        return JsonResponse({"detail": "Sign in to continue."}, status=400)
 
     try:
         claims = verify_id_token(token)
@@ -151,9 +151,9 @@ def sign_in(request):
 
     email = (claims.get("email") or "").strip()
     if not email or not claims.get("email_verified", False):
-        return JsonResponse({"detail": "This Google account has no verified email address."}, status=403)
+        return JsonResponse({"detail": "Verify your email address before signing in."}, status=403)
 
-    # Keyed on the Firebase UID, so changing the Google address keeps the history.
+    # Keyed on the Firebase UID, so changing an address keeps the history.
     customer, _ = Customer.objects.update_or_create(
         firebase_uid=claims["uid"],
         defaults={"email": email, "name": (claims.get("name") or "").strip()[:120],
