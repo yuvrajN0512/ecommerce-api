@@ -426,7 +426,7 @@ def whatsapp_webhook(request):
                     if mobile.startswith("91") and len(mobile) == 12 and mobile.isdigit():
                         orders = Order.objects.filter(mobile=mobile[2:])
                         orders.update(whatsapp_opt_in=False)
-                        NotificationEvent.objects.filter(order__in=orders, status="pending").update(status="suppressed")
+                        NotificationEvent.objects.filter(order__in=orders, channel="whatsapp", status="pending").update(status="suppressed")
             for state in value.get("statuses", []):
                 new_status = state.get("status")
                 event = NotificationEvent.objects.filter(provider_reference=state.get("id", "")).exclude(provider_reference="").first()

@@ -481,6 +481,27 @@ class StoreAPITests(TestCase):
             event.order.refresh_from_db()
             self.assertFalse(event.order.whatsapp_opt_in)
 
+    def test_whatsapp_stop_suppresses_only_whatsapp_events(self):
+        placed = self.client.post("/api/v1/orders/", self.payload, format="json",
+                                  HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()))
+        self.assertEqual(placed.status_code, 201)
+        order = Order.objects.get()
+        self.assertEqual(set(order.notifications.values_list("channel", flat=True)), {"whatsapp", "email"})
+
+        stop = {"object": "whatsapp_business_account", "entry": [{"changes": [{"value": {
+            "messages": [{"from": "919876543210", "text": {"body": "STOP"}}]
+        }}]}]}
+        body = json.dumps(stop).encode()
+        signature = "sha256=" + hmac.new(b"mock-app-secret", body, hashlib.sha256).hexdigest()
+        with patch.dict("os.environ", {"WHATSAPP_APP_SECRET": "mock-app-secret"}):
+            response = self.client.post("/api/v1/notifications/whatsapp/webhook/", body,
+                                        content_type="application/json", HTTP_X_HUB_SIGNATURE_256=signature)
+        self.assertEqual(response.status_code, 200)
+        order.refresh_from_db()
+        self.assertFalse(order.whatsapp_opt_in)
+        self.assertEqual(dict(order.notifications.values_list("channel", "status")),
+                         {"whatsapp": "suppressed", "email": "pending"})
+
     # The worker refuses to drain the queue until the Meta account is configured, so
     # reaching the provider at all is now a precondition for this failure path.
     @patch("store.management.commands.send_whatsapp.whatsapp_configured", return_value=True)
@@ -1073,7 +1094,7 @@ class StoreAPITests(TestCase):
         Order.objects.update(staff_note="Ring the bell twice")
         row = self.client.get("/api/v1/account/orders/").data[0]
         for leaked in ("staff_note", "idempotency_key", "request_hash", "email",
-                       "razorpay_order_id", "razorpay_payment_id", "icarry_shipment_id", "mobile"):
+                       "razorpay_order_id", "razorpay_payment_id", "mobile"):
             self.assertNotIn(leaked, row)
 
     def test_scheduled_discount_and_staff_preview(self):

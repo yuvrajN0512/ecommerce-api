@@ -301,7 +301,7 @@ class AdminOrderSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Order
-        fields = ["id", "public_id", "number", "guest_name", "mobile", "street_address", "city", "state", "pincode", "status", "payment_method", "payment_status", "subtotal_paise", "discount_paise", "coupon_code", "shipping_paise", "total_paise", "razorpay_order_id", "razorpay_payment_id", "manual_payment_reference", "late_refund_id", "payment_expires_at", "paid_at", "icarry_shipment_id", "courier", "tracking_number", "tracking_url", "staff_note", "archived_at", "return_status", "return_request_id", "created_at", "updated_at", "items"]
+        fields = ["id", "public_id", "number", "guest_name", "mobile", "street_address", "city", "state", "pincode", "status", "payment_method", "payment_status", "subtotal_paise", "discount_paise", "coupon_code", "shipping_paise", "total_paise", "razorpay_order_id", "razorpay_payment_id", "manual_payment_reference", "late_refund_id", "payment_expires_at", "paid_at", "courier", "tracking_number", "tracking_url", "staff_note", "archived_at", "return_status", "return_request_id", "created_at", "updated_at", "items"]
         read_only_fields = ["id", "public_id", "number", "guest_name", "mobile", "street_address", "city", "state", "pincode", "payment_method", "payment_status", "subtotal_paise", "discount_paise", "coupon_code", "shipping_paise", "total_paise", "paid_at", "created_at", "updated_at", "items"]
 
 

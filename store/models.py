@@ -638,10 +638,8 @@ class Order(models.Model):
     shipping_paise = models.PositiveIntegerField()
     total_paise = models.PositiveIntegerField()
     tracking_number = models.CharField(max_length=120, blank=True)
-    # Shipments booked by hand: the courier the parcel went out with. Blank when the
-    # shipment came from a provider integration, which supplies its own name.
+    # Staff record the courier when they dispatch an order manually.
     courier = models.CharField(max_length=80, blank=True)
-    icarry_shipment_id = models.CharField(max_length=100, blank=True)
     tracking_url = models.URLField(blank=True)
     staff_note = models.TextField(blank=True)
     archived_at = models.DateTimeField(null=True, blank=True)

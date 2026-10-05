@@ -1,6 +1,6 @@
-# Yuvii backend
+# 3D Evolution backend
 
-Django REST Framework API for the Yuvii clothing store. Use PostgreSQL for the store database. Guest checkout uses a name, Indian mobile number, delivery address and six-digit PIN; customer accounts and email are not required.
+Django REST Framework API for the 3D Evolution store. Use PostgreSQL in production. Customers sign in through Firebase before placing an order.
 
 ## Local setup
 
@@ -28,22 +28,22 @@ Set `RAZORPAY_KEY_ID` and `RAZORPAY_KEY_SECRET` to test credentials in `.env`. S
 
 **Operational rule:** An online order awaiting payment cannot be fulfilled or cancelled through the staff transition endpoint. This keeps its reserved stock from being released while a late payment might still capture. Review unresolved payments in Razorpay before manually resolving them. The `payment_expires_at` timestamp identifies attempts to review; it does not automatically void a Razorpay order. Never put Razorpay secrets in Vite variables or browser code. Use separate test and live credentials.
 
-## iCarry shipping
+## Shipping
 
-Set `ICARRY_USERNAME`, `ICARRY_API_KEY`, `ICARRY_PICKUP_ADDRESS_ID`, and a long random `ICARRY_CALLBACK_TOKEN` in `.env`. Staff can book a confirmed, processing or packed order at `/api/v1/staff/orders/{id}/book_icarry/` with `state_code`, `weight_grams`, `length_cm`, `width_cm`, and `height_cm`. The booking response stores the shipment ID, AWB and tracking URL. Configure iCarry status POST callbacks to `/api/v1/shipping/icarry/callback/?token=<ICARRY_CALLBACK_TOKEN>`; the token is checked before changing the shipment state. The delivery PIN remains in the address for the courier, but the old local PIN allowlist is not used. iCarry may still reject a specific destination if no courier serves it.
+Staff dispatch an order through `POST /api/v1/staff/orders/{id}/ship_manually/`, recording the courier and tracking number supplied by the courier. The delivery PIN remains in the customer's address. No shipping provider API is required.
 
 ## Returns
 
-A guest can request a return for a delivered order with its order number and mobile at `/api/v1/returns/request/`, then check `/api/v1/returns/status/`. Staff review requests under `/api/v1/staff/returns/`, approve or reject, mark an item received and issue a Razorpay refund or record the reference of a manual COD refund. Return eligibility and refund policy should be set by the store owner before launch.
+A customer can request a return for a delivered order with its order number and mobile at `/api/v1/returns/request/`, then check `/api/v1/returns/status/`. Staff review requests under `/api/v1/staff/returns/`, approve or reject, mark an item received and issue a Razorpay refund or record the reference of a manual COD refund. Return eligibility and refund policy should be set by the store owner before launch.
 
 The staff dashboard now includes Returns and Payments pages. Payments fetches the current Razorpay order and attempts. A pending checkout can be closed and its stock restored only after seven days beyond its local review timestamp, when Razorpay still reports a created order with zero attempts and zero paid amount. A later captured payment is requested for refund and flagged in staff notes. Provider calls still need test-account validation before this workflow is used operationally.
 
 ## Customer updates
 
-The guest checkout offers an optional, unchecked WhatsApp opt-in that names Yuvii and order/delivery updates. The order stores the choice and its timestamp. Only opted-in orders create WhatsApp notification events for COD orders, captured online payments, shipment and delivery changes, cancellation, and processed refunds. Events remain `pending` until explicitly submitted. The default sender supports Meta WhatsApp Cloud API. Set `WHATSAPP_GRAPH_VERSION`, `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_APP_SECRET`, and `WHATSAPP_VERIFY_TOKEN` in `.env`. Configure one approved template name per event using the `WHATSAPP_TEMPLATE_*` variables. Each template's body must have exactly one text variable for the Yuvii order number. Use the language code matching the approved templates.
+The checkout offers an optional, unchecked WhatsApp opt-in for order and delivery updates. The order stores the choice and its timestamp. Only opted-in orders create WhatsApp notification events for COD orders, captured online payments, shipment and delivery changes, cancellation, and processed refunds. Events remain `pending` until explicitly submitted. The default sender supports Meta WhatsApp Cloud API. Set `WHATSAPP_GRAPH_VERSION`, `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_APP_SECRET`, and `WHATSAPP_VERIFY_TOKEN` in `.env`. Configure one approved template name per event using the `WHATSAPP_TEMPLATE_*` variables. Each template's body must have exactly one text variable for the 3D Evolution order number. Use the language code matching the approved templates.
 
 `python manage.py send_whatsapp` reports pending events without sending. `python manage.py send_whatsapp --send` submits up to 20 pending events to Meta. It is deliberately manual until a provider account and approved templates have been tested. A request with an uncertain result moves to `review` and is not automatically retried, preventing accidental duplicate messages. The webhook at `/api/v1/notifications/whatsapp/webhook/` verifies Meta's challenge token and signed status callbacks, then records sent, delivered, read, or failed. Configure that HTTPS URL in the Meta app once hosted. Meta accepting a message is recorded as `submitted`, not delivered.
-An inbound `STOP` or `UNSUBSCRIBE` message from the customer's number disables future Yuvii WhatsApp messages for that number and suppresses pending events.
+An inbound `STOP` or `UNSUBSCRIBE` message from the customer's number disables future WhatsApp messages for that number and suppresses pending WhatsApp events.
 
 ## Core endpoints
 
@@ -52,12 +52,11 @@ An inbound `STOP` or `UNSUBSCRIBE` message from the customer's number disables f
 | GET | `/api/v1/products/`, `/api/v1/products/{slug}/` | Active catalogue |
 | GET | `/api/v1/collections/`, `/api/v1/banners/` | Storefront content |
 | POST | `/api/v1/checkout/quote/` | Server-priced bag and shipping |
-| POST | `/api/v1/orders/` | Guest COD/online order; requires UUID `Idempotency-Key` |
+| POST | `/api/v1/orders/` | Signed-in COD/online order; requires UUID `Idempotency-Key` |
 | POST | `/api/v1/payments/razorpay/verify/` | Verify checkout payment |
 | POST | `/api/v1/payments/razorpay/webhook/` | Signed provider events |
 | POST | `/api/v1/returns/request/` | Guest return request |
 | GET | `/api/v1/returns/status/` | Guest return status |
-| POST | `/api/v1/shipping/icarry/callback/` | iCarry shipment updates |
 | GET | `/api/v1/staff/dashboard/` | Staff overview |
 | GET/POST | `/api/v1/staff/returns/` | Staff return workflow |
 
@@ -70,7 +69,7 @@ Staff routes require a Django staff session and CSRF protection. Product images 
 .\.venv\Scripts\python.exe manage.py test
 ```
 
-Before taking live orders, test one Razorpay payment and refund and one iCarry booking/tracking callback with the owner's provider accounts. Confirm shipping charges, GST/tax, product photos and return policy. Deploying PostgreSQL, persistent product-media storage, provider webhooks and monitoring is a separate hosting step.
+Before taking live orders, test one Razorpay payment and refund and one manual shipment with the chosen courier. Confirm shipping charges, GST/tax, product photos and return policy. Deploying PostgreSQL, persistent product-media storage, provider webhooks and monitoring is a separate hosting step.
 
 ## Shipping rates by state
 

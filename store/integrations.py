@@ -5,11 +5,23 @@ import hashlib
 import hmac
 import json
 import os
+from html import escape
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 from rest_framework.exceptions import APIException
+
+
+BREVO_ENDPOINT = "https://api.brevo.com/v3/smtp/email"
+EMAIL_SUBJECTS = {
+    "order_placed": "Order {number} confirmed",
+    "payment_received": "Payment received for order {number}",
+    "order_shipped": "Order {number} has shipped",
+    "order_delivered": "Order {number} has been delivered",
+    "order_cancelled": "Order {number} has been cancelled",
+    "refund_processed": "Refund processed for order {number}",
+}
 
 
 class ProviderUnavailable(APIException):
@@ -95,7 +107,7 @@ def verify_webhook_signature(raw_body, signature):
 
 
 def brevo_configured():
-    return bool(os.getenv("BREVO_API_KEY", "").strip())
+    return bool(os.getenv("BREVO_API_KEY", "").strip() and os.getenv("BREVO_SENDER_EMAIL", "").strip())
 
 
 def _brevo_sender():
@@ -130,7 +142,11 @@ def send_order_email(order, event_type):
     }
     body = json.dumps(payload).encode()
     headers = {"api-key": key, "content-type": "application/json", "accept": "application/json"}
-    return (_request(BREVO_ENDPOINT, body, headers) or {}).get("messageId", "")
+    response = _request(BREVO_ENDPOINT, body, headers)
+    message_id = response.get("messageId") if isinstance(response, dict) else None
+    if not isinstance(message_id, str) or not message_id.strip():
+        raise ProviderUnavailable("Brevo did not confirm the email request.")
+    return message_id
 
 
 def _order_email_html(order, event_type):
@@ -140,8 +156,8 @@ def _order_email_html(order, event_type):
     confirmation has to be readable in the ones that strip the most.
     """
     lines = "".join(
-        f"<tr><td style='padding:6px 0'>{item.name}"
-        f"{' &middot; ' + item.option_label if item.option_label else ''}"
+        f"<tr><td style='padding:6px 0'>{escape(item.name)}"
+        f"{' &middot; ' + escape(item.option_label) if item.option_label else ''}"
         f" &times; {item.quantity}</td>"
         f"<td style='padding:6px 0;text-align:right'>&#8377;{item.line_total_paise / 100:,.2f}</td></tr>"
         for item in order.items.all()
@@ -155,12 +171,12 @@ def _order_email_html(order, event_type):
         "refund_processed": "Your refund has been issued.",
     }.get(event_type, "An update on your order.")
     tracking = (
-        f"<p>Tracking number: <strong>{order.tracking_number}</strong></p>"
+        f"<p>Tracking number: <strong>{escape(order.tracking_number)}</strong></p>"
         if event_type == "order_shipped" and order.tracking_number else ""
     )
     return f"""<div style="font-family:Arial,Helvetica,sans-serif;color:#1a1a1a;max-width:560px">
   <h1 style="font-size:20px;margin:0 0 6px">{headline}</h1>
-  <p style="margin:0 0 18px;color:#555">Order <strong>{order.number}</strong></p>
+  <p style="margin:0 0 18px;color:#555">Order <strong>{escape(order.number)}</strong></p>
   {tracking}
   <table style="width:100%;border-collapse:collapse;font-size:14px">{lines}
     <tr><td style="padding:10px 0;border-top:1px solid #ddd">Delivery</td>
@@ -169,6 +185,6 @@ def _order_email_html(order, event_type):
         <td style="padding:6px 0;text-align:right;font-weight:bold">&#8377;{order.total_paise / 100:,.2f}</td></tr>
   </table>
   <p style="margin:18px 0 0;color:#555;font-size:13px">
-    {order.street_address}, {order.city}, {order.state} {order.pincode}
+    {escape(order.street_address)}, {escape(order.city)}, {escape(order.state)} {escape(order.pincode)}
   </p>
 </div>"""
