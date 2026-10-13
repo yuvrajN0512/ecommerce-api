@@ -99,6 +99,45 @@ class StoreAPITests(TestCase):
         response = self.client.post("/api/v1/checkout/quote/", {"items": self.payload["items"], "pincode": "60001"}, format="json")
         self.assertEqual(response.status_code, 400)
 
+    @patch("store.services.create_razorpay_order")
+    def test_preorder_requires_manual_payment_and_does_not_expire(self, provider):
+        self.product.is_preorder = True
+        self.product.save(update_fields=["is_preorder"])
+        quoted = self.client.post("/api/v1/checkout/quote/", self.payload, format="json")
+        self.assertTrue(quoted.data["manual_required"])
+        self.assertFalse(quoted.data["cod_available"])
+        self.assertFalse(quoted.data["online_available"])
+        for method in ["cod", "online"]:
+            rejected = self.client.post("/api/v1/orders/", {**self.payload, "payment_method": method},
+                                        format="json", HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()))
+            self.assertEqual(rejected.status_code, 400, rejected.data)
+        key = str(uuid.uuid4())
+        payload = {**self.payload, "payment_method": "manual"}
+        accepted = self.client.post("/api/v1/orders/", payload, format="json", HTTP_IDEMPOTENCY_KEY=key)
+        self.assertEqual(accepted.status_code, 201, accepted.data)
+        order = Order.objects.get(number=accepted.data["number"])
+        self.assertEqual(order.payment_status, Order.PaymentStatus.PENDING)
+        self.assertIsNone(order.payment_expires_at)
+        self.assertFalse(order.razorpay_order_id)
+        self.assertTrue(NotificationEvent.objects.filter(order=order, event_type="order_placed").exists())
+        retried = self.client.post("/api/v1/orders/", payload, format="json", HTTP_IDEMPOTENCY_KEY=key)
+        self.assertEqual(retried.status_code, 200)
+        self.assertEqual(Order.objects.count(), 1)
+        provider.assert_not_called()
+
+    def test_location_updates_are_public_and_require_staff(self):
+        details = {"store_address": "12 Workshop Road\nChennai", "contact_phone": "9876543210",
+                   "contact_email": "shop@example.com", "map_url": "https://maps.google.com/?q=Chennai"}
+        denied = self.client.patch("/api/v1/staff/settings/", details, format="json")
+        self.assertIn(denied.status_code, [401, 403])
+        owner = get_user_model().objects.create_superuser("location-owner", password="test-only-password")
+        self.client.force_authenticate(owner)
+        saved = self.client.patch("/api/v1/staff/settings/", details, format="json")
+        self.assertEqual(saved.status_code, 200, saved.data)
+        public = self.client.get("/api/v1/policies/")
+        for field, value in details.items():
+            self.assertEqual(public.data[field], value)
+
     def test_published_category_creates_store_page(self):
         category = Category.objects.create(name="Summer Edit", slug="summer-edit", headline="Made for bright days", image_url="https://example.com/summer.jpg", is_active=True)
         self.product.category_ref = category
@@ -643,8 +682,12 @@ class StoreAPITests(TestCase):
         order, = self._bulk_setup(orders=1)
         url = f"/api/v1/staff/orders/{order.id}/record-manual-payment/"
 
-        # A customer cannot choose manual at checkout.
-        rejected = self.client.post("/api/v1/orders/", {**self.payload, "payment_method": "manual"},
+        # A customer cannot choose manual for a regular product. Use the
+        # remaining unit so stock validation does not mask the payment rule.
+        self.variant.stock_on_hand += 1
+        self.variant.save(update_fields=["stock_on_hand"])
+        rejected = self.client.post("/api/v1/orders/", {**self.payload, "payment_method": "manual",
+                                    "items": [{**self.payload["items"][0], "quantity": 1}]},
                                     format="json", HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()))
         self.assertEqual(rejected.status_code, 400)
 

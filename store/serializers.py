@@ -168,10 +168,11 @@ class PlaceOrderSerializer(QuoteInputSerializer):
     address = serializers.CharField(max_length=240)
     city = serializers.CharField(max_length=100)
     state = serializers.CharField(max_length=100)
-    # Manual payment is recorded by staff, never chosen by a customer.
+    # Manual checkout is allowed only for carts containing a preorder.
     payment_method = serializers.ChoiceField(choices=[
         (Order.PaymentMethod.COD, Order.PaymentMethod.COD.label),
         (Order.PaymentMethod.ONLINE, Order.PaymentMethod.ONLINE.label),
+        (Order.PaymentMethod.MANUAL, Order.PaymentMethod.MANUAL.label),
     ])
     whatsapp_opt_in = serializers.BooleanField(required=False, default=False)
 

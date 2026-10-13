@@ -106,6 +106,7 @@ def _weight_fees(lines, settings, state):
 
 def quote(data, lock=False):
     lines = _lines(data, lock=lock)
+    manual_required = any(v.product.is_preorder for v, _ in lines)
     subtotal = sum(v.price_paise * quantity for v, quantity in lines)
     settings = StoreSettings.current()
     state = data.get("state", "")
@@ -163,8 +164,9 @@ def quote(data, lock=False):
         "coupon_code": coupon_code,
         "shipping_paise": shipping,
         "total_paise": subtotal - discount + shipping,
-        "cod_available": settings.cod_enabled,
-        "online_available": bool(os.getenv("RAZORPAY_KEY_ID") and os.getenv("RAZORPAY_KEY_SECRET")),
+        "manual_required": manual_required,
+        "cod_available": settings.cod_enabled and not manual_required,
+        "online_available": not manual_required and bool(os.getenv("RAZORPAY_KEY_ID") and os.getenv("RAZORPAY_KEY_SECRET")),
     }, lines
 
 
@@ -185,6 +187,11 @@ def place_order(data, idempotency_key, customer=None):
     if is_cod and not settings.cod_enabled:
         raise ValidationError({"payment_method": "Cash on delivery is currently unavailable."})
     priced, lines = quote(data, lock=True)
+    is_manual = data["payment_method"] == Order.PaymentMethod.MANUAL
+    if priced["manual_required"] and not is_manual:
+        raise ValidationError({"payment_method": "Preorders require manual payment. We will contact you soon."})
+    if is_manual and not priced["manual_required"]:
+        raise ValidationError({"payment_method": "Manual payment is only available for preorders."})
     order = Order.objects.create(
         idempotency_key=idempotency_key, request_hash=fingerprint,
         customer=customer,
@@ -196,7 +203,7 @@ def place_order(data, idempotency_key, customer=None):
         whatsapp_opt_in_at=timezone.now() if data.get("whatsapp_opt_in") else None,
         city=data["city"], state=data["state"], pincode=data["pincode"],
         payment_method=data["payment_method"], payment_status=Order.PaymentStatus.COD_DUE if is_cod else Order.PaymentStatus.PENDING,
-        payment_expires_at=None if is_cod else timezone.now() + timedelta(minutes=30),
+        payment_expires_at=None if is_cod or is_manual else timezone.now() + timedelta(minutes=30),
         subtotal_paise=priced["subtotal_paise"], discount_paise=priced["discount_paise"],
         coupon_code=priced["coupon_code"], shipping_paise=priced["shipping_paise"],
         total_paise=priced["total_paise"],
@@ -213,13 +220,13 @@ def place_order(data, idempotency_key, customer=None):
         # warehouse. `Variant.committed` reads that straight off the OrderItem
         # above, so there is nothing to write here and no movement to record --
         # on hand only changes when the parcel actually ships.
-    if not is_cod:
+    if not is_cod and not is_manual:
         order.razorpay_order_id = create_razorpay_order(order)
         order.save(update_fields=["razorpay_order_id", "updated_at"])
     if customer and customer.mobile != data["phone"]:
         customer.mobile = data["phone"]
         customer.save(update_fields=["mobile"])
-    if is_cod:
+    if is_cod or is_manual:
         queue_notification(order, "order_placed")
     return order, True
 
