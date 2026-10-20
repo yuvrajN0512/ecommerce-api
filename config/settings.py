@@ -187,6 +187,9 @@ if SERVE_FRONTEND:
 # and link previews are written against it; without it they use the host the
 # request arrived on, which behind a proxy may not be the one to index.
 SITE_URL = os.getenv("SITE_URL", "").strip().rstrip("/")
+# Set on the test environment: every page says noindex and robots.txt
+# disallows everything, so the staging copy never appears in search results.
+SEO_NOINDEX = flag("SEO_NOINDEX")
 STORAGES = {
     "default": {"BACKEND": "django.core.files.storage.FileSystemStorage"},
     # Hashes each file's name and serves it compressed, so browsers can cache

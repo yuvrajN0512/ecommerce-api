@@ -246,6 +246,9 @@ def render_head(request, path, meta):
     if meta is None:
         status = 404
         meta = {"title": "Page not found", "robots": "noindex,follow"}
+    elif settings.SEO_NOINDEX:
+        # A staging copy must not compete with the real store in search.
+        meta = {**meta, "robots": "noindex,nofollow"}
     title = meta["title"]
     # An admin-written SEO title often names the store already.
     if not meta.get("full_title") and store.store_name.lower() not in title.lower():
@@ -294,6 +297,8 @@ def frontend_shell(request, *args, **kwargs):
 
 
 def robots_txt(request):
+    if settings.SEO_NOINDEX:
+        return HttpResponse("User-agent: *\nDisallow: /\n", content_type="text/plain; charset=utf-8")
     lines = ["User-agent: *", "Allow: /"]
     lines += [f"Disallow: {path}" for path in PRIVATE_PATHS]
     lines += ["", f"Sitemap: {site_url(request)}/sitemap.xml", ""]

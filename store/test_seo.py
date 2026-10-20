@@ -100,6 +100,16 @@ class SeoTests(TestCase):
         types = {item["@type"] for item in self.json_ld(html)}
         self.assertEqual(types, {"Organization", "WebSite"})
 
+    def test_a_test_environment_is_kept_out_of_search(self):
+        with override_settings(SEO_NOINDEX=True):
+            robots = self.client.get("/robots.txt").content.decode()
+            response, html = self.render("/product/bambu-a1")
+        self.assertIn("Disallow: /\n", robots)
+        self.assertNotIn("Sitemap:", robots)
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('<meta name="robots" content="noindex,nofollow">', html)
+        self.assertNotIn('rel="canonical"', html)
+
     def test_text_cannot_break_out_of_the_tags(self):
         self.product.name = '</title><script>alert(1)</script>'
         self.product.save()
