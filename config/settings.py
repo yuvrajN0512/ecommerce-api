@@ -45,6 +45,12 @@ if not SECRET_KEY:
         raise RuntimeError("DJANGO_SECRET_KEY is required when DJANGO_DEBUG is false")
 
 ALLOWED_HOSTS = csv("DJANGO_ALLOWED_HOSTS", "127.0.0.1,localhost")
+# The platform's health check calls the container directly as localhost. The
+# proxy in front only forwards requests addressed to the configured domains,
+# so outside traffic never arrives under these names.
+for _local in ("localhost", "127.0.0.1"):
+    if _local not in ALLOWED_HOSTS:
+        ALLOWED_HOSTS.append(_local)
 CSRF_TRUSTED_ORIGINS = origins("DJANGO_CSRF_TRUSTED_ORIGINS", "http://localhost:4173,http://127.0.0.1:4173,http://localhost:4180,http://127.0.0.1:4180,http://localhost:4182,http://127.0.0.1:4182,http://localhost:5173,http://127.0.0.1:5173")
 # Render's service-reference host is internal; requests and health checks use
 # its public hostname. Keep explicit custom domains and add the platform host.
@@ -210,6 +216,9 @@ if not DEBUG:
     # redirects forever.
     SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
     SECURE_SSL_REDIRECT = flag("DJANGO_SECURE_SSL_REDIRECT", True)
+    # The health check is plain HTTP inside the container; a redirect to
+    # https://localhost would fail it and roll every release back.
+    SECURE_REDIRECT_EXEMPT = [r"^health/$"]
     # Six months, and only once the domain is known to serve HTTPS correctly:
     # a browser that sees this will refuse plain HTTP for that long.
     SECURE_HSTS_SECONDS = int(os.getenv("DJANGO_HSTS_SECONDS", "15552000"))
