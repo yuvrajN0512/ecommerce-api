@@ -327,6 +327,8 @@ class StoreAPITests(TestCase):
         self.assertEqual(NotificationEvent.objects.filter(channel="whatsapp").count(), 0)
         self.assertEqual(NotificationEvent.objects.filter(channel="email").count(), 1)
 
+    # Keys in a developer's .env would otherwise send this to Razorpay.
+    @patch.dict("os.environ", {"RAZORPAY_KEY_ID": "", "RAZORPAY_KEY_SECRET": ""})
     def test_stock_and_payment_gates(self):
         oversized = {**self.payload, "items": [{"productId": "linen-shirt", "option": "M", "quantity": 4}]}
         self.assertEqual(self.client.post("/api/v1/orders/", oversized, format="json", HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4())).status_code, 409)
