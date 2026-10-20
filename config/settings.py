@@ -98,7 +98,9 @@ MIDDLEWARE = [
     # immediately after SecurityMiddleware and before everything else.
     "whitenoise.middleware.WhiteNoiseMiddleware",
     "corsheaders.middleware.CorsMiddleware",
-    "django.contrib.sessions.middleware.SessionMiddleware",
+    # Django's, except a cookie for a session that no longer exists is not
+    # deleted: that is what signed shoppers out straight after Google sign-in.
+    "store.middleware.StoreSessionMiddleware",
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
     "django.contrib.auth.middleware.AuthenticationMiddleware",
