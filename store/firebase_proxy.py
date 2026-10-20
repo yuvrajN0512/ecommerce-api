@@ -21,12 +21,18 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 from django.http import Http404, HttpResponse
+from django.views.decorators.clickjacking import xframe_options_sameorigin
 
 # Passed straight through from Firebase's response; the rest is hop-by-hop or
 # rewritten by Django itself.
 _FORWARD_HEADERS = ("content-type", "cache-control", "etag", "last-modified", "expires")
 
 
+# Firebase loads /__/auth/iframe inside the storefront to collect the sign-in
+# result. Django's default X-Frame-Options: DENY made the browser refuse that
+# frame, so Google sign-in returned and then never completed. SAMEORIGIN allows
+# only this site to frame it, which is still a refusal to every other site.
+@xframe_options_sameorigin
 def firebase_auth_handler(request, path):
     """Proxy one file of Firebase's hosted auth handler."""
     project = os.getenv("FIREBASE_PROJECT_ID", "").strip()
