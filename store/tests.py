@@ -262,6 +262,42 @@ class StoreAPITests(TestCase):
         self.assertEqual(response.status_code, 201, response.data)
         self.assertEqual(Order.objects.get().pincode, "110001")
 
+    def test_manual_payment_is_refused_until_the_owner_enables_it(self):
+        payload = {**self.payload, "payment_method": "manual"}
+        quote = self.client.post("/api/v1/checkout/quote/", {"items": self.payload["items"], "pincode": "600001"}, format="json")
+        self.assertFalse(quote.data["manual_available"])
+        response = self.client.post("/api/v1/orders/", payload, format="json", HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()))
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(Order.objects.count(), 0)
+
+    def test_manual_payment_order_waits_for_staff_to_collect(self):
+        StoreSettings.objects.filter(pk=1).update(manual_payment_enabled=True)
+        quote = self.client.post("/api/v1/checkout/quote/", {"items": self.payload["items"], "pincode": "600001"}, format="json")
+        self.assertTrue(quote.data["manual_available"])
+        payload = {**self.payload, "payment_method": "manual"}
+        response = self.client.post("/api/v1/orders/", payload, format="json", HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()))
+        self.assertEqual(response.status_code, 201, response.data)
+        order = Order.objects.get()
+        self.assertEqual(order.payment_method, Order.PaymentMethod.MANUAL)
+        self.assertEqual(order.payment_status, Order.PaymentStatus.PENDING)
+        # The team collects payment by phone, so the order neither expires nor
+        # goes to Razorpay, and the customer is told it was received.
+        self.assertIsNone(order.payment_expires_at)
+        self.assertIsNone(order.razorpay_order_id)
+        self.assertNotIn("razorpay_order_id", response.data)
+        self.assertTrue(NotificationEvent.objects.filter(order=order, event_type="order_placed").exists())
+
+        staff = get_user_model().objects.create_superuser("manual-owner", password="test-only-password")
+        self.client.force_authenticate(staff)
+        blocked = self.client.post(f"/api/v1/staff/orders/{order.id}/transition/", {"status": "confirmed"}, format="json")
+        self.assertEqual(blocked.status_code, 409)
+        paid = self.client.post(f"/api/v1/staff/orders/{order.id}/record-manual-payment/", {"reference": "UPI 4321"}, format="json")
+        self.assertEqual(paid.status_code, 200, paid.data)
+        self.assertEqual(paid.data["payment_status"], "paid")
+        self.assertEqual(paid.data["manual_payment_reference"], "UPI 4321")
+        confirmed = self.client.post(f"/api/v1/staff/orders/{order.id}/transition/", {"status": "confirmed"}, format="json")
+        self.assertEqual(confirmed.status_code, 200, confirmed.data)
+
     def test_staff_customer_list_masks_mobile_and_detail_shows_history(self):
         response = self.client.post("/api/v1/orders/", self.payload, format="json", HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()))
         self.assertEqual(response.status_code, 201, response.data)

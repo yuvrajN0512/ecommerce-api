@@ -168,11 +168,7 @@ class PlaceOrderSerializer(QuoteInputSerializer):
     address = serializers.CharField(max_length=240)
     city = serializers.CharField(max_length=100)
     state = serializers.CharField(max_length=100)
-    # Manual payment is recorded by staff, never chosen by a customer.
-    payment_method = serializers.ChoiceField(choices=[
-        (Order.PaymentMethod.COD, Order.PaymentMethod.COD.label),
-        (Order.PaymentMethod.ONLINE, Order.PaymentMethod.ONLINE.label),
-    ])
+    payment_method = serializers.ChoiceField(choices=Order.PaymentMethod.choices)
     whatsapp_opt_in = serializers.BooleanField(required=False, default=False)
 
 
@@ -256,7 +252,7 @@ class AdminWeightRateSerializer(serializers.ModelSerializer):
 class AdminSettingsSerializer(serializers.ModelSerializer):
     class Meta:
         model = StoreSettings
-        fields = ["checkout_enabled", "cod_enabled", "tax_policy_confirmed", "store_name", "standard_shipping_fee_paise", "home_state", "home_state_shipping_fee_paise", "free_shipping_threshold_paise", "contact_email", "contact_phone", "whatsapp_number", "whatsapp_message", "map_url", "gst_number", "footer_tagline", "store_address", "footer_payment_note", "faq_eyebrow", "faq_heading", "faq_intro", "faq_button_label", "faq_button_url", "blog_eyebrow", "blog_heading", "blog_intro", "blog_hero_url", "return_policy", "shipping_policy", "privacy_policy", "terms", "hidden_sections"]
+        fields = ["checkout_enabled", "cod_enabled", "manual_payment_enabled", "tax_policy_confirmed", "store_name", "standard_shipping_fee_paise", "home_state", "home_state_shipping_fee_paise", "free_shipping_threshold_paise", "contact_email", "contact_phone", "whatsapp_number", "whatsapp_message", "map_url", "gst_number", "footer_tagline", "store_address", "footer_payment_note", "faq_eyebrow", "faq_heading", "faq_intro", "faq_button_label", "faq_button_url", "blog_eyebrow", "blog_heading", "blog_intro", "blog_hero_url", "return_policy", "shipping_policy", "privacy_policy", "terms", "hidden_sections"]
 
 
 class StockAdjustmentSerializer(serializers.Serializer):

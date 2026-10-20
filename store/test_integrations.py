@@ -15,7 +15,8 @@ class BrevoOrderEmailTests(SimpleTestCase):
             number="YV-123", email="buyer@example.com", guest_name="Buyer",
             shipping_paise=5000, total_paise=15000,
             street_address="12 Main Street", city="Chennai", state="Tamil Nadu",
-            pincode="600001", tracking_number="",
+            pincode="600001", tracking_number="", mobile="9876543210",
+            payment_method="online", payment_status="paid",
             items=SimpleNamespace(all=lambda: [SimpleNamespace(
                 name="Printer", option_label="Black", quantity=1,
                 line_total_paise=10000,

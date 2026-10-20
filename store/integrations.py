@@ -174,6 +174,10 @@ def _order_email_html(order, event_type):
         f"<p>Tracking number: <strong>{escape(order.tracking_number)}</strong></p>"
         if event_type == "order_shipped" and order.tracking_number else ""
     )
+    if (event_type == "order_placed" and order.payment_method == "manual"
+            and order.payment_status == "pending"):
+        tracking += ("<p>You chose to pay later. Our team will call or message you on "
+                     f"{escape(order.mobile)} to collect payment before dispatch.</p>")
     return f"""<div style="font-family:Arial,Helvetica,sans-serif;color:#1a1a1a;max-width:560px">
   <h1 style="font-size:20px;margin:0 0 6px">{headline}</h1>
   <p style="margin:0 0 18px;color:#555">Order <strong>{escape(order.number)}</strong></p>

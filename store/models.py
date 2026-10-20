@@ -336,6 +336,9 @@ class StoreSettings(models.Model):
 
     checkout_enabled = models.BooleanField(default=False)
     cod_enabled = models.BooleanField(default=False)
+    # "Pay later": the order is placed with payment pending and the team phones
+    # or messages the customer to collect it, then records it on the order.
+    manual_payment_enabled = models.BooleanField(default=False)
     tax_policy_confirmed = models.BooleanField(default=False)
     store_name = models.CharField(max_length=80, default="3D Evolution")
     standard_shipping_fee_paise = models.PositiveIntegerField(default=0)
@@ -591,8 +594,9 @@ class Order(models.Model):
     class PaymentMethod(models.TextChoices):
         COD = "cod", "Cash on delivery"
         ONLINE = "online", "Online"
-        # Recorded by staff when money arrived outside the store: bank transfer,
-        # a UPI collection, or cash handed over. Never offered at checkout.
+        # Money collected outside the store: bank transfer, a UPI collection, or
+        # cash handed over. Chosen at checkout as "pay later" when the owner
+        # enables it, or recorded by staff against any unpaid order.
         MANUAL = "manual", "Manual payment"
 
     class PaymentStatus(models.TextChoices):
