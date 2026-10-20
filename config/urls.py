@@ -1,12 +1,12 @@
 from django.conf import settings
 from django.conf.urls.static import static
-from django.http import FileResponse
 from django.views.static import serve
 from django.contrib import admin
 from django.urls import re_path, include, path
 from rest_framework.routers import DefaultRouter
 
 from store import views
+from store import seo
 from store import staff_auth
 from store import customer_auth
 from store.firebase_proxy import firebase_auth_handler
@@ -28,6 +28,8 @@ router.register("weight-rates", views.StaffWeightRateViewSet, basename="staff-we
 
 urlpatterns = [
     path("health/", views.health),
+    path("robots.txt", seo.robots_txt),
+    path("sitemap.xml", seo.sitemap_xml),
     path("api/v1/staff/session/", staff_auth.session),
     path("api/v1/staff/login/", staff_auth.sign_in),
     path("api/v1/staff/logout/", staff_auth.sign_out),
@@ -101,11 +103,10 @@ elif settings.SERVE_MEDIA:
 # the browser, so anything not claimed above has to return the app's shell or a
 # refresh on those pages gives a 404. API, admin, static and media are excluded
 # by the pattern so a genuine miss there still reports as one.
+#
+# The shell is rewritten per page with that page's title, description and
+# structured data (see store/seo.py), and answers 404 where nothing lives.
 if settings.SERVE_FRONTEND:
-
-    def frontend_shell(request, *args, **kwargs):
-        return FileResponse(open(settings.FRONTEND_DIST / "index.html", "rb"))
-
     urlpatterns += [
-        re_path(r"^(?!api/|admin/|static/|media/).*$", frontend_shell),
+        re_path(r"^(?!api/|admin/|static/|media/).*$", seo.frontend_shell),
     ]

@@ -180,7 +180,13 @@ if SERVE_FRONTEND:
     # WhiteNoise serves the hashed asset files at the root of the domain; the
     # catch-all in urls.py handles the routes the browser resolves itself.
     WHITENOISE_ROOT = FRONTEND_DIST
-    WHITENOISE_INDEX_FILE = True
+    # Off so "/" reaches store.seo.frontend_shell like every other page and
+    # gets the homepage's own title, description and structured data.
+    WHITENOISE_INDEX_FILE = False
+# The public address, e.g. https://3devolution.in. Canonical links, the sitemap
+# and link previews are written against it; without it they use the host the
+# request arrived on, which behind a proxy may not be the one to index.
+SITE_URL = os.getenv("SITE_URL", "").strip().rstrip("/")
 STORAGES = {
     "default": {"BACKEND": "django.core.files.storage.FileSystemStorage"},
     # Hashes each file's name and serves it compressed, so browsers can cache
