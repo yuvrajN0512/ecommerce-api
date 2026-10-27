@@ -1,4 +1,5 @@
 import json
+import os
 from datetime import timedelta
 
 from django.contrib.auth import authenticate, login, logout
@@ -9,7 +10,10 @@ from django.views.decorators.http import require_http_methods
 
 from .permissions import permissions_for_user
 
-STAFF_SESSION_MINUTES = 30
+# A staff shift, not a coffee break: the admin is used all day and a half-hour
+# timeout signed the owner out mid-edit. Set DJANGO_STAFF_SESSION_MINUTES to
+# shorten it on a shared machine.
+STAFF_SESSION_MINUTES = int(os.getenv("DJANGO_STAFF_SESSION_MINUTES", "1440"))
 
 
 @ensure_csrf_cookie

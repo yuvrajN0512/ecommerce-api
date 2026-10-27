@@ -21,6 +21,7 @@ from rest_framework.test import APIClient
 
 from .customer_auth import SESSION_KEY as CUSTOMER_SESSION_KEY
 from .services import change_order_status, queue_notification, restock_return, status_route
+from .staff_auth import STAFF_SESSION_MINUTES
 from .subcategories import seed_existing_subcategories
 from .permissions import ALL_PERMISSIONS, ROLES
 from .models import Category, Coupon, Customer, HomeBanner, ShippingWeightRate, NotificationEvent, Order, Product, ReturnRequest, StaffProfile, StockMovement, StoreSettings, Variant
@@ -576,8 +577,11 @@ class StoreAPITests(TestCase):
         response = self.client.post("/api/v1/staff/login/", {"username": "owner", "password": "secret"}, format="json")
         self.assertEqual(response.status_code, 200)
         expiry = datetime.fromisoformat(response.json()["expires_at"])
-        self.assertLessEqual(expiry - timezone.now(), timedelta(minutes=30))
-        self.assertGreater(expiry - timezone.now(), timedelta(minutes=29))
+        # Read from the setting rather than repeating the number, so changing how
+        # long a shift lasts does not fail a test that is not about the length.
+        window = timedelta(minutes=STAFF_SESSION_MINUTES)
+        self.assertLessEqual(expiry - timezone.now(), window)
+        self.assertGreater(expiry - timezone.now(), window - timedelta(minutes=1))
         self.assertEqual(self.client.get("/api/v1/staff/session/").json()["expires_at"], response.json()["expires_at"])
         self.assertEqual(self.client.post("/api/v1/staff/logout/").status_code, 200)
 
