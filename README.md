@@ -20,7 +20,7 @@ Fill the database settings in `.env`, create the PostgreSQL database, then run:
 .\.venv\Scripts\python.exe manage.py runserver 127.0.0.1:8000
 ```
 
-`YUVII_USE_SQLITE=1` is available for isolated local development and tests. Open the React staff dashboard at `/staff`; Django admin is at `http://127.0.0.1:8000/admin/`. The frontend Vite server proxies `/api` and `/admin` to Django. Configure products, variants, stock, store shipping fee, tax policy, COD and checkout in staff settings before accepting orders. New products start as drafts.
+`YUVII_USE_SQLITE=1` is available for isolated local development and tests. Open the React staff dashboard at `/staff`; Django admin is at `http://127.0.0.1:8000/admin/`. The frontend Vite server proxies `/api` and `/admin` to Django. Configure products, variants, stock, store shipping fee, tax policy, manual payment and checkout in staff settings before accepting orders. New products start as drafts.
 
 ## Payments
 
@@ -34,13 +34,13 @@ Staff dispatch an order through `POST /api/v1/staff/orders/{id}/ship_manually/`,
 
 ## Returns
 
-A customer can request a return for a delivered order with its order number and mobile at `/api/v1/returns/request/`, then check `/api/v1/returns/status/`. Staff review requests under `/api/v1/staff/returns/`, approve or reject, mark an item received and issue a Razorpay refund or record the reference of a manual COD refund. Return eligibility and refund policy should be set by the store owner before launch.
+A customer can request a return for a delivered order with its order number and mobile at `/api/v1/returns/request/`, then check `/api/v1/returns/status/`. Staff review requests under `/api/v1/staff/returns/`, approve or reject, mark an item received and issue a Razorpay refund or record the reference of a manual refund. Return eligibility and refund policy should be set by the store owner before launch.
 
 The staff dashboard now includes Returns and Payments pages. Payments fetches the current Razorpay order and attempts. A pending checkout can be closed and its stock restored only after seven days beyond its local review timestamp, when Razorpay still reports a created order with zero attempts and zero paid amount. A later captured payment is requested for refund and flagged in staff notes. Provider calls still need test-account validation before this workflow is used operationally.
 
 ## Customer updates
 
-The checkout offers an optional, unchecked WhatsApp opt-in for order and delivery updates. The order stores the choice and its timestamp. Only opted-in orders create WhatsApp notification events for COD orders, captured online payments, shipment and delivery changes, cancellation, and processed refunds. Events remain `pending` until explicitly submitted. The default sender supports Meta WhatsApp Cloud API. Set `WHATSAPP_GRAPH_VERSION`, `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_APP_SECRET`, and `WHATSAPP_VERIFY_TOKEN` in `.env`. Configure one approved template name per event using the `WHATSAPP_TEMPLATE_*` variables. Each template's body must have exactly one text variable for the 3D Evolution order number. Use the language code matching the approved templates.
+The checkout offers an optional, unchecked WhatsApp opt-in for order and delivery updates. The order stores the choice and its timestamp. Only opted-in orders create WhatsApp notification events for captured online and manual payments, shipment and delivery changes, cancellation, and processed refunds. Events remain `pending` until explicitly submitted. The default sender supports Meta WhatsApp Cloud API. Set `WHATSAPP_GRAPH_VERSION`, `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_APP_SECRET`, and `WHATSAPP_VERIFY_TOKEN` in `.env`. Configure one approved template name per event using the `WHATSAPP_TEMPLATE_*` variables. Each template's body must have exactly one text variable for the 3D Evolution order number. Use the language code matching the approved templates.
 
 `python manage.py send_whatsapp` reports pending events without sending. `python manage.py send_whatsapp --send` submits up to 20 pending events to Meta. It is deliberately manual until a provider account and approved templates have been tested. A request with an uncertain result moves to `review` and is not automatically retried, preventing accidental duplicate messages. The webhook at `/api/v1/notifications/whatsapp/webhook/` verifies Meta's challenge token and signed status callbacks, then records sent, delivered, read, or failed. Configure that HTTPS URL in the Meta app once hosted. Meta accepting a message is recorded as `submitted`, not delivered.
 An inbound `STOP` or `UNSUBSCRIBE` message from the customer's number disables future WhatsApp messages for that number and suppresses pending WhatsApp events.
@@ -52,7 +52,7 @@ An inbound `STOP` or `UNSUBSCRIBE` message from the customer's number disables f
 | GET | `/api/v1/products/`, `/api/v1/products/{slug}/` | Active catalogue |
 | GET | `/api/v1/collections/`, `/api/v1/banners/` | Storefront content |
 | POST | `/api/v1/checkout/quote/` | Server-priced bag and shipping |
-| POST | `/api/v1/orders/` | Signed-in COD/online order; requires UUID `Idempotency-Key` |
+| POST | `/api/v1/orders/` | Signed-in manual/online order; requires UUID `Idempotency-Key` |
 | POST | `/api/v1/payments/razorpay/verify/` | Verify checkout payment |
 | POST | `/api/v1/payments/razorpay/webhook/` | Signed provider events |
 | POST | `/api/v1/returns/request/` | Guest return request |
@@ -87,15 +87,15 @@ Before taking live orders, test one Razorpay payment and refund and one manual s
 
 ## Bulk order actions
 
-`POST /api/v1/staff/orders/bulk-transition/` takes `{"ids": [...], "status": "..."}` and moves every selected order to that status, walking the stages in between so staff pick an outcome rather than each step. Every hop still runs `change_order_status`, so payment, stock and tracking rules all apply. `POST /api/v1/staff/orders/bulk-capture/` records payment for the selection: a delivered COD order is marked collected, an online order is re-checked against Razorpay and marked paid only when the provider reports a capture. `GET /api/v1/staff/orders/invoices/?ids=1,2,3` returns one printable page holding each order summary. All three report `updated`/`captured` and `skipped` with a reason per order instead of failing the whole batch; a provider error on one online order does not stop the rest. At most 100 orders per call.
+`POST /api/v1/staff/orders/bulk-transition/` takes `{"ids": [...], "status": "..."}` and moves every selected order to that status, walking the stages in between so staff pick an outcome rather than each step. Every hop still runs `change_order_status`, so payment, stock and tracking rules all apply. `POST /api/v1/staff/orders/bulk-capture/` records payment for the selection: an online order is re-checked against Razorpay and marked paid only when the provider reports a capture, while a manual order is skipped because each needs its own reference. `GET /api/v1/staff/orders/invoices/?ids=1,2,3` returns one printable page holding each order summary. All three report `updated`/`captured` and `skipped` with a reason per order instead of failing the whole batch; a provider error on one online order does not stop the rest. At most 100 orders per call.
 
 `on_hold` is an order status. An order can be held from placed, confirmed, processing or packed, and resumes to confirmed, processing or packed. Shipping is only reachable once it is packed again, so a held order cannot be dispatched by mistake.
 
 ## Payment methods
 
-The store has three: `cod`, `online` (Razorpay, which offers the customer UPI, card and net banking at its own screen) and `manual`. Migration `0016` collapsed the former `upi`, `card` and `netbanking` orders into `online`.
+The store has two: `online` (Razorpay, which offers the customer UPI, card and net banking at its own screen) and `manual`, the catch-all for money collected outside the store. Migration `0016` collapsed the former `upi`, `card` and `netbanking` orders into `online`; migration `0065` folded `cod` into `manual` and retired the `cod_due` payment status with it.
 
-Manual payment is recorded by staff and never offered at checkout — the checkout serializer accepts only `cod` and `online`. `POST /api/v1/staff/orders/{id}/record-manual-payment/` takes a `reference` and marks the order paid, storing it in `manual_payment_reference`. It requires a reference, refuses an order that is already paid or closed, and refuses one whose Razorpay attempt is still pending, so the same money is never counted twice. Bulk capture deliberately skips manual orders, because each needs its own reference.
+Manual payment is offered at checkout as "pay later" when the owner enables it, and is also recorded by staff against any unpaid order. Nothing is fulfilled until it is recorded: cash on delivery was the one method that shipped unpaid, and folding it in retired that exception. `POST /api/v1/staff/orders/{id}/record-manual-payment/` takes a `reference` and marks the order paid, storing it in `manual_payment_reference`. It requires a reference, refuses an order that is already paid or closed, and refuses one whose Razorpay attempt is still pending, so the same money is never counted twice. Bulk capture deliberately skips manual orders, because each needs its own reference.
 
 A manual order behaves like an online one for fulfilment: nothing ships until the payment is recorded, enforced by the existing rule that blocks fulfilment while payment is pending. An unpaid manual order can still be cancelled without gateway reconciliation, since no provider holds the money.
 

@@ -92,30 +92,33 @@ class Product(models.Model):
     tags = models.JSONField(default=list, blank=True)
     seo_title = models.CharField(max_length=180, blank=True)
     seo_description = models.CharField(max_length=320, blank=True)
-    color = models.CharField(max_length=80, blank=True)
-    color_hex = models.CharField(max_length=7, blank=True, default="")
     image = models.ImageField(upload_to="products/", blank=True)
     image_url = models.URLField(blank=True)
     gallery_urls = models.JSONField(default=list, blank=True)
-    # A single product video, shown after the photographs.
-    video_url = models.URLField(blank=True)
     # What this product's two variant axes are called, e.g. "Material" and "Size".
     # Only the labels differ per product; the values still live on the variant.
     option_one_name = models.CharField(max_length=40, blank=True, default="Size")
     option_two_name = models.CharField(max_length=40, blank=True, default="Colour")
     status = models.CharField(max_length=10, choices=Status.choices, default=Status.DRAFT)
-    # Drives the homepage's "Hot selling" row.
+    # Drives the homepage's "Hot selling" row, and is the only thing that does.
+    # Stock is not consulted, so a ticked product that has sold out keeps its
+    # place with a Sold out badge. With none of these ticked the row has no
+    # products and the homepage leaves the section out entirely.
     featured = models.BooleanField(default=False)
-    # Drives the homepage's "Browse our latest products" row. That shelf used to
-    # be whatever eight in-stock products happened to come first, with nothing
-    # the owner could set. With none of these ticked it still falls back to that,
-    # so the row is never empty on a store that has not chosen any.
+    # Drives the homepage's "Browse our latest products" row, and is the only
+    # thing that does: a product appears there when this is ticked and not
+    # otherwise. Stock is not consulted, so a ticked product that has sold out
+    # keeps its place with a Sold out badge rather than silently dropping out.
+    # With none of these ticked the row has no products and the homepage leaves
+    # the section out entirely.
     show_in_latest = models.BooleanField(default=False)
     is_preorder = models.BooleanField(default=False)
-    # Drives the homepage's "Printers under ₹50,000" shelf. That row used to be
-    # whatever printer happened to fall under the cap, with nothing the owner
-    # could set. With none of these ticked it still falls back to that, so the
-    # row is never empty on a store that has not chosen any.
+    # Drives the homepage's "Printers under ₹50,000" shelf, and is the only
+    # thing that does. Stock is not consulted, so a ticked product that has sold
+    # out keeps its place with a Sold out badge. With none of these ticked the
+    # row has no products and the homepage leaves the section out entirely.
+    # The price in that heading is wording only and no longer filters anything,
+    # so a ticked product shows there whatever it costs.
     show_in_affordable = models.BooleanField(default=False)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -141,11 +144,12 @@ class Variant(models.Model):
     price_paise = models.PositiveIntegerField(validators=[MinValueValidator(1)])
     compare_at_paise = models.PositiveIntegerField(null=True, blank=True)
     # What the item costs us. Staff-only: it must never reach a public serializer.
-    cost_paise = models.PositiveIntegerField(null=True, blank=True)
-    barcode = models.CharField(max_length=60, blank=True)
     # The swatch colour for this variant, when the option axis is a colour.
     # Per variant rather than per product: one product now carries every colour.
-    color_hex = models.CharField(max_length=7, blank=True, default="")
+    # A plain "#rrggbb" for a single colour, or a CSS gradient for a colourway
+    # that is several at once: a tri-colour filament has no one hex, and the
+    # swatch is painted with `background`, which takes either.
+    color_hex = models.CharField(max_length=160, blank=True, default="")
     # The photograph of this colourway. Blank falls back to the product's own
     # image, so a product whose variants are not visually distinct needs none.
     image_url = models.URLField(blank=True)
@@ -250,7 +254,6 @@ class StockMovement(models.Model):
 class DeliveryZone(models.Model):
     pincode = models.CharField(max_length=6, unique=True, validators=[pin_validator])
     is_active = models.BooleanField(default=True)
-    cod_allowed = models.BooleanField(default=False)
     shipping_fee_paise = models.PositiveIntegerField(default=0)
     note = models.CharField(max_length=180, blank=True)
 
@@ -335,7 +338,6 @@ class StoreSettings(models.Model):
     """Single row. Checkout stays off until the owner confirms operating rules."""
 
     checkout_enabled = models.BooleanField(default=False)
-    cod_enabled = models.BooleanField(default=False)
     # "Pay later": the order is placed with payment pending and the team phones
     # or messages the customer to collect it, then records it on the order.
     manual_payment_enabled = models.BooleanField(default=False)
@@ -592,15 +594,15 @@ class Order(models.Model):
     )
 
     class PaymentMethod(models.TextChoices):
-        COD = "cod", "Cash on delivery"
         ONLINE = "online", "Online"
-        # Money collected outside the store: bank transfer, a UPI collection, or
-        # cash handed over. Chosen at checkout as "pay later" when the owner
-        # enables it, or recorded by staff against any unpaid order.
+        # Every rupee collected outside the store: a bank transfer, a UPI
+        # collection, or cash handed over on delivery. Chosen at checkout as
+        # "pay later" when the owner enables it, or recorded by staff against
+        # any unpaid order. Cash on delivery used to be a method of its own;
+        # it is one of the ways this one gets settled now.
         MANUAL = "manual", "Manual payment"
 
     class PaymentStatus(models.TextChoices):
-        COD_DUE = "cod_due", "COD due"
         PENDING = "pending", "Pending"
         PAID = "paid", "Paid"
         FAILED = "failed", "Failed"

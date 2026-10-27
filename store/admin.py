@@ -110,7 +110,7 @@ class StockMovementAdmin(admin.ModelAdmin):
 
 @admin.register(StoreSettings)
 class StoreSettingsAdmin(admin.ModelAdmin):
-    list_display = ("store_name", "checkout_enabled", "cod_enabled", "tax_policy_confirmed")
+    list_display = ("store_name", "checkout_enabled", "manual_payment_enabled", "tax_policy_confirmed")
 
     def has_add_permission(self, request):
         return not StoreSettings.objects.exists()

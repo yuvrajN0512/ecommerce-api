@@ -163,7 +163,6 @@ def quote(data, lock=False):
         "coupon_code": coupon_code,
         "shipping_paise": shipping,
         "total_paise": subtotal - discount + shipping,
-        "cod_available": settings.cod_enabled,
         "manual_available": settings.manual_payment_enabled,
         "online_available": bool(os.getenv("RAZORPAY_KEY_ID") and os.getenv("RAZORPAY_KEY_SECRET")),
     }, lines
@@ -182,11 +181,8 @@ def place_order(data, idempotency_key, customer=None):
     settings = StoreSettings.current()
     if not settings.checkout_enabled or not settings.tax_policy_confirmed:
         raise Conflict("Checkout has not been enabled by the store owner.")
-    is_cod = data["payment_method"] == Order.PaymentMethod.COD
     is_manual = data["payment_method"] == Order.PaymentMethod.MANUAL
-    is_online = not (is_cod or is_manual)
-    if is_cod and not settings.cod_enabled:
-        raise ValidationError({"payment_method": "Cash on delivery is currently unavailable."})
+    is_online = not is_manual
     if is_manual and not settings.manual_payment_enabled:
         raise ValidationError({"payment_method": "Pay later is currently unavailable."})
     priced, lines = quote(data, lock=True)
@@ -200,7 +196,7 @@ def place_order(data, idempotency_key, customer=None):
         whatsapp_opt_in=data.get("whatsapp_opt_in", False),
         whatsapp_opt_in_at=timezone.now() if data.get("whatsapp_opt_in") else None,
         city=data["city"], state=data["state"], pincode=data["pincode"],
-        payment_method=data["payment_method"], payment_status=Order.PaymentStatus.COD_DUE if is_cod else Order.PaymentStatus.PENDING,
+        payment_method=data["payment_method"], payment_status=Order.PaymentStatus.PENDING,
         # Only a Razorpay attempt expires. A pay-later order waits for the team
         # to collect, and they close it by hand if the customer never pays.
         payment_expires_at=timezone.now() + timedelta(minutes=30) if is_online else None,
@@ -377,13 +373,16 @@ def status_route(current, target):
 @transaction.atomic
 def change_order_status(order_id, status, tracking_number=None, staff_note=None):
     order = Order.objects.select_for_update().get(pk=order_id)
+    # Nothing leaves the warehouse unpaid. Cash on delivery used to be the one
+    # exception — its "COD due" status sat outside this set on purpose — and
+    # folding it into manual payment retired that exception with it: staff
+    # record the bank, UPI or cash reference, and only then does the order move.
     if order.payment_status in {Order.PaymentStatus.PENDING, Order.PaymentStatus.FAILED} and status != Order.Status.CANCELLED:
         raise Conflict("Payment must be captured before fulfilment.")
     if status not in ORDER_TRANSITIONS.get(order.status, set()):
         raise Conflict(f"Cannot change {order.status} to {status}.")
     if status == Order.Status.CANCELLED and not (
-        order.payment_method == Order.PaymentMethod.COD
-        or (order.payment_method == Order.PaymentMethod.MANUAL and order.payment_status != Order.PaymentStatus.PAID)
+        order.payment_method == Order.PaymentMethod.MANUAL and order.payment_status != Order.PaymentStatus.PAID
     ):
         raise Conflict("Paid orders require payment and refund reconciliation before cancellation. Contact support for manual review.")
     if status == Order.Status.SHIPPED and not (tracking_number or order.tracking_number):
@@ -415,7 +414,7 @@ def change_order_status(order_id, status, tracking_number=None, staff_note=None)
 def release_unpaid_order(order_id):
     """Close an old, provider-verified, never-attempted checkout."""
     order = Order.objects.select_for_update().get(pk=order_id)
-    if (order.payment_method == Order.PaymentMethod.COD or order.payment_status != Order.PaymentStatus.PENDING
+    if (order.payment_method == Order.PaymentMethod.MANUAL or order.payment_status != Order.PaymentStatus.PENDING
             or order.status != Order.Status.PLACED or not order.payment_expires_at
             or order.payment_expires_at > timezone.now() - timedelta(days=7)):
         raise Conflict("Only old, unpaid online orders can be closed.")

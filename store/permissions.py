@@ -14,7 +14,7 @@ CATALOGUE = [
         ("orders.view", "View orders", "See orders, customers on them and delivery addresses."),
         ("orders.edit", "Edit and fulfil orders", "Move orders through confirmed, packed, shipped and delivered."),
         ("orders.cancel", "Cancel orders", "Cancel an order and return its stock."),
-        ("orders.capture_payment", "Capture payments", "Record COD collection and manual payments, and confirm online captures."),
+        ("orders.capture_payment", "Capture payments", "Record manual payments and confirm online captures."),
         ("orders.refund", "Refund and manage returns", "Approve returns, receive items and issue refunds."),
         ("orders.print", "Print order summaries", "Open and print order summaries."),
     ]),

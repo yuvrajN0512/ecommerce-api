@@ -20,7 +20,7 @@ class PublicProductSerializer(serializers.ModelSerializer):
         model = Product
         fields = ["id", "name", "category", "brand", "price", "compare_at", "image", "gallery",
                   "options", "option_one_name", "option_two_name",
-                  "in_stock", "is_preorder", "featured", "show_in_latest", "tags", "description", "video_url", "show_in_affordable"]
+                  "in_stock", "is_preorder", "featured", "show_in_latest", "tags", "description", "show_in_affordable"]
 
     def get_price(self, product):
         prices = [v.price_paise for v in product.variants.all() if v.is_active]
@@ -157,7 +157,11 @@ class LineInputSerializer(serializers.Serializer):
 
 class QuoteInputSerializer(serializers.Serializer):
     items = LineInputSerializer(many=True, allow_empty=False)
-    pincode = serializers.RegexField(r"^[0-9]{6}$", error_messages={"invalid": "Enter exactly six digits."})
+    # A price needs the state and nothing else, so the bag quotes without a PIN.
+    # An order still carries one -- PlaceOrderSerializer below makes it required
+    # again, because the parcel has to be addressed even though it is not priced
+    # from the PIN.
+    pincode = serializers.RegexField(r"^[0-9]{6}$", required=False, allow_blank=True, error_messages={"invalid": "Enter exactly six digits."})
     state = serializers.CharField(max_length=100, required=False, allow_blank=True)
     coupon_code = serializers.CharField(max_length=40, required=False, allow_blank=True)
 
@@ -168,11 +172,16 @@ class PlaceOrderSerializer(QuoteInputSerializer):
     address = serializers.CharField(max_length=240)
     city = serializers.CharField(max_length=100)
     state = serializers.CharField(max_length=100)
+    pincode = serializers.RegexField(r"^[0-9]{6}$", error_messages={"invalid": "Enter exactly six digits."})
     payment_method = serializers.ChoiceField(choices=Order.PaymentMethod.choices)
     whatsapp_opt_in = serializers.BooleanField(required=False, default=False)
 
 
 class AdminVariantSerializer(serializers.ModelSerializer):
+    # Same reason as the product, banner and category editors: a photograph
+    # uploaded for a colourway comes back as a stored path, and the plain
+    # URLField refused it with "Enter a valid URL" when the variant was saved.
+    image_url = StoredMediaURLField()
     product_name = serializers.CharField(source="product.name", read_only=True)
     product_brand = serializers.CharField(source="product.brand", read_only=True)
     product_image = serializers.ImageField(source="product.image", read_only=True)
@@ -185,7 +194,7 @@ class AdminVariantSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Variant
-        fields = ["id", "product", "product_name", "product_brand", "product_image", "product_image_url", "category", "sku", "option_one", "option_two", "color_hex", "image_url", "gallery_urls", "price_paise", "compare_at_paise", "cost_paise", "barcode", "weight_grams", "length_cm", "width_cm", "height_cm", "stock_on_hand", "unavailable", "incoming", "committed", "available", "is_active", "sort_order"]
+        fields = ["id", "product", "product_name", "product_brand", "product_image", "product_image_url", "category", "sku", "option_one", "option_two", "color_hex", "image_url", "gallery_urls", "price_paise", "compare_at_paise", "weight_grams", "length_cm", "width_cm", "height_cm", "stock_on_hand", "unavailable", "incoming", "committed", "available", "is_active", "sort_order"]
         # Quantities move only through the inventory screen's adjustments, which
         # record a StockMovement; a plain PATCH would change stock with no trail.
         read_only_fields = ["stock_on_hand", "unavailable", "incoming"]
@@ -197,7 +206,7 @@ class AdminProductSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Product
-        fields = ["id", "slug", "name", "category", "category_ref", "description", "brand", "brand_ref", "tags", "seo_title", "seo_description", "color", "color_hex", "image", "image_url", "gallery_urls", "video_url", "option_one_name", "option_two_name", "status", "featured", "show_in_latest", "show_in_affordable", "is_preorder", "variants", "created_at", "updated_at"]
+        fields = ["id", "slug", "name", "category", "category_ref", "description", "brand", "brand_ref", "tags", "seo_title", "seo_description", "image", "image_url", "gallery_urls", "option_one_name", "option_two_name", "status", "featured", "show_in_latest", "show_in_affordable", "is_preorder", "variants", "created_at", "updated_at"]
         read_only_fields = ["created_at", "updated_at"]
 
     def validate(self, attrs):
@@ -252,7 +261,7 @@ class AdminWeightRateSerializer(serializers.ModelSerializer):
 class AdminSettingsSerializer(serializers.ModelSerializer):
     class Meta:
         model = StoreSettings
-        fields = ["checkout_enabled", "cod_enabled", "manual_payment_enabled", "tax_policy_confirmed", "store_name", "standard_shipping_fee_paise", "home_state", "home_state_shipping_fee_paise", "free_shipping_threshold_paise", "contact_email", "contact_phone", "whatsapp_number", "whatsapp_message", "map_url", "gst_number", "footer_tagline", "store_address", "footer_payment_note", "faq_eyebrow", "faq_heading", "faq_intro", "faq_button_label", "faq_button_url", "blog_eyebrow", "blog_heading", "blog_intro", "blog_hero_url", "return_policy", "shipping_policy", "privacy_policy", "terms", "hidden_sections"]
+        fields = ["checkout_enabled", "manual_payment_enabled", "tax_policy_confirmed", "store_name", "standard_shipping_fee_paise", "home_state", "home_state_shipping_fee_paise", "free_shipping_threshold_paise", "contact_email", "contact_phone", "whatsapp_number", "whatsapp_message", "map_url", "gst_number", "footer_tagline", "store_address", "footer_payment_note", "faq_eyebrow", "faq_heading", "faq_intro", "faq_button_label", "faq_button_url", "blog_eyebrow", "blog_heading", "blog_intro", "blog_hero_url", "return_policy", "shipping_policy", "privacy_policy", "terms", "hidden_sections"]
 
 
 class StockAdjustmentSerializer(serializers.Serializer):

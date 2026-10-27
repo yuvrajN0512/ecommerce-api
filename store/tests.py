@@ -78,9 +78,9 @@ class StoreAPITests(TestCase):
         # The settings row is a singleton pinned to pk=1 and a data migration
         # now seeds the storefront wording onto it, so it already exists here.
         StoreSettings.objects.update_or_create(pk=1, defaults=dict(
-            checkout_enabled=True, cod_enabled=True, tax_policy_confirmed=True,
+            checkout_enabled=True, manual_payment_enabled=True, tax_policy_confirmed=True,
             standard_shipping_fee_paise=9900))
-        self.payload = {"items": [{"productId": "linen-shirt", "option": "M", "quantity": 2}], "pincode": "600001", "name": "Asha", "phone": "9876543210", "address": "12 Main Street", "city": "Chennai", "state": "Tamil Nadu", "payment_method": "cod", "whatsapp_opt_in": True}
+        self.payload = {"items": [{"productId": "linen-shirt", "option": "M", "quantity": 2}], "pincode": "600001", "name": "Asha", "phone": "9876543210", "address": "12 Main Street", "city": "Chennai", "state": "Tamil Nadu", "payment_method": "manual", "whatsapp_opt_in": True}
         # Ordering needs a signed-in customer, so that is the resting state here.
         # The test that covers the gate signs out first.
         self.customer = self._sign_in()
@@ -92,7 +92,7 @@ class StoreAPITests(TestCase):
         response = self.client.post("/api/v1/checkout/quote/", {"items": self.payload["items"], "pincode": "600001"}, format="json")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.data["total_paise"], 309700)
-        self.assertTrue(response.data["cod_available"])
+        self.assertTrue(response.data["manual_available"])
         nationwide = self.client.post("/api/v1/checkout/quote/", {"items": self.payload["items"], "pincode": "110001"}, format="json")
         self.assertEqual(nationwide.status_code, 200)
         self.assertEqual(nationwide.data["shipping_paise"], 9900)
@@ -156,6 +156,8 @@ class StoreAPITests(TestCase):
         option = self.client.get("/api/v1/products/").data["results"][0]["options"][0]
         self.assertTrue(option["in_stock"])
 
+        # Staff record the payment before anything is packed.
+        Order.objects.filter(pk=order.pk).update(payment_status=Order.PaymentStatus.PAID)
         change_order_status(order.id, Order.Status.PACKED)
         self.variant.refresh_from_db()
         self.assertEqual((self.variant.stock_on_hand, self.variant.committed), (3, 2))
@@ -263,6 +265,7 @@ class StoreAPITests(TestCase):
         self.assertEqual(Order.objects.get().pincode, "110001")
 
     def test_manual_payment_is_refused_until_the_owner_enables_it(self):
+        StoreSettings.objects.filter(pk=1).update(manual_payment_enabled=False)
         payload = {**self.payload, "payment_method": "manual"}
         quote = self.client.post("/api/v1/checkout/quote/", {"items": self.payload["items"], "pincode": "600001"}, format="json")
         self.assertFalse(quote.data["manual_available"])
@@ -622,8 +625,14 @@ class StoreAPITests(TestCase):
         standard = self.client.post("/api/v1/checkout/quote/", {"items": [{"productId": "linen-shirt", "option": "M", "quantity": 1}], "pincode": "600001"}, format="json")
         self.assertEqual(standard.data["shipping_paise"], 0)
 
-    def _bulk_setup(self, orders=3):
-        """A staff session and `orders` freshly placed COD orders."""
+    def _bulk_setup(self, orders=3, paid=True):
+        """A staff session and `orders` freshly placed manual-payment orders.
+
+        Marked paid by default, standing in for staff recording the bank or UPI
+        reference: nothing is fulfilled until the money is in, so a test about
+        packing or shipping needs that step done first. Pass paid=False to
+        exercise the unpaid path.
+        """
         staff = get_user_model().objects.create_user("bulk_staff", password="secret", is_staff=True)
         self.client.force_authenticate(staff)
         self.variant.stock_on_hand = orders * 2
@@ -633,6 +642,11 @@ class StoreAPITests(TestCase):
             response = self.client.post("/api/v1/orders/", self.payload, format="json", HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()))
             self.assertEqual(response.status_code, 201, response.data)
             placed.append(Order.objects.get(number=response.data["number"]))
+        if paid:
+            Order.objects.filter(pk__in=[order.pk for order in placed]).update(
+                payment_status=Order.PaymentStatus.PAID, paid_at=timezone.now())
+            for order in placed:
+                order.refresh_from_db()
         return placed
 
     def _advance(self, order, *steps, tracking=None):
@@ -678,10 +692,11 @@ class StoreAPITests(TestCase):
         self.assertEqual(self.client.post("/api/v1/staff/orders/bulk-transition/", {"ids": [first.id], "status": "nonsense"}, format="json").status_code, 400)
 
     def test_manual_payment_is_staff_only_and_needs_a_reference(self):
-        order, = self._bulk_setup(orders=1)
+        order, = self._bulk_setup(orders=1, paid=False)
         url = f"/api/v1/staff/orders/{order.id}/record-manual-payment/"
 
-        # A customer cannot choose manual at checkout.
+        # A customer cannot choose manual at checkout while the owner has it off.
+        StoreSettings.objects.filter(pk=1).update(manual_payment_enabled=False)
         rejected = self.client.post("/api/v1/orders/", {**self.payload, "payment_method": "manual"},
                                     format="json", HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()))
         self.assertEqual(rejected.status_code, 400)
@@ -720,23 +735,28 @@ class StoreAPITests(TestCase):
         cancelled = self.client.post(f"/api/v1/staff/orders/{order.id}/transition/", {"status": "cancelled"}, format="json")
         self.assertEqual(cancelled.status_code, 200, cancelled.data)
 
-    def test_bulk_capture_only_collects_delivered_cod(self):
-        waiting, delivered = self._bulk_setup(orders=2)
-        self._advance(delivered, "confirmed", "processing", "packed")
-        self._advance(delivered, "shipped", tracking="AWB2")
-        self._advance(delivered, "delivered")
+    def test_bulk_capture_never_invents_a_manual_payment(self):
+        """Bulk capture is for online orders only.
 
-        response = self.client.post("/api/v1/staff/orders/bulk-capture/", {"ids": [waiting.id, delivered.id]}, format="json")
+        Cash on delivery used to be collectable in bulk once an order reached
+        delivered. With it folded into manual payment there is nothing to bulk
+        collect: money taken outside the store is recorded one order at a time,
+        against its own bank, UPI or cash reference, so a reference is never
+        invented for a batch.
+        """
+        unpaid, paid = self._bulk_setup(orders=2, paid=False)
+        Order.objects.filter(pk=paid.pk).update(payment_status=Order.PaymentStatus.PAID)
+
+        response = self.client.post("/api/v1/staff/orders/bulk-capture/",
+                                    {"ids": [unpaid.id, paid.id]}, format="json")
         self.assertEqual(response.status_code, 200, response.data)
-        self.assertEqual([row["number"] for row in response.data["captured"]], [delivered.number])
-        self.assertEqual([row["number"] for row in response.data["skipped"]], [waiting.number])
-        delivered.refresh_from_db()
-        self.assertEqual(delivered.payment_status, Order.PaymentStatus.PAID)
-        self.assertIsNotNone(delivered.paid_at)
-        # A second pass reports it rather than counting the money twice.
-        again = self.client.post("/api/v1/staff/orders/bulk-capture/", {"ids": [delivered.id]}, format="json")
-        self.assertEqual(again.data["captured"], [])
-        self.assertEqual(again.data["skipped"][0]["reason"], "Already paid.")
+        self.assertEqual(response.data["captured"], [])
+        reasons = {row["number"]: row["reason"] for row in response.data["skipped"]}
+        self.assertIn("reference", reasons[unpaid.number])
+        self.assertEqual(reasons[paid.number], "Already paid.")
+        unpaid.refresh_from_db()
+        self.assertEqual(unpaid.payment_status, Order.PaymentStatus.PENDING)
+        self.assertIsNone(unpaid.paid_at)
 
     def test_bulk_invoices_render_every_selected_order(self):
         first, second = self._bulk_setup(orders=2)
@@ -749,7 +769,8 @@ class StoreAPITests(TestCase):
         self.assertEqual(self.client.get("/api/v1/staff/orders/invoices/?ids=").status_code, 400)
 
     def test_order_work_views_archive_and_internal_note(self):
-        first, second = self._bulk_setup(orders=2)
+        # Unpaid on purpose: this covers the "unpaid" work view.
+        first, second = self._bulk_setup(orders=2, paid=False)
         base = "/api/v1/staff/orders/"
         self.assertEqual(self.client.get(base + "?view=unfulfilled").data["count"], 2)
         archived = self.client.post(f"{base}{first.id}/archive/", {"archived": True}, format="json")
@@ -766,8 +787,8 @@ class StoreAPITests(TestCase):
         second.status = Order.Status.CANCELLED
         second.save(update_fields=["status"])
         self.assertEqual([row["id"] for row in self.client.get(base + "?view=unpaid").data["results"]], [first.id])
-        self.assertEqual([row["id"] for row in self.client.get(base + "?payment=cod_due").data["results"]], [first.id])
-        self.assertEqual(self.client.get("/api/v1/staff/payment-summary/").data["breakdown"]["cod_due"]["count"], 1)
+        self.assertEqual([row["id"] for row in self.client.get(base + "?payment=pending").data["results"]], [first.id])
+        self.assertEqual(self.client.get("/api/v1/staff/payment-summary/").data["breakdown"]["pending"]["count"], 1)
         self.assertEqual(self.client.get("/api/v1/staff/dashboard/").data["unpaid_orders"], 1)
 
     def test_inventory_rows_carry_category_and_filter_by_it(self):
@@ -914,7 +935,8 @@ class StoreAPITests(TestCase):
         settings.save()
 
         def shipping(state):
-            response = self.client.post("/api/v1/checkout/quote/", {"items": items, "pincode": "600001", "state": state}, format="json")
+            # The bag quotes on the state alone; it never asks for a PIN.
+            response = self.client.post("/api/v1/checkout/quote/", {"items": items, "state": state}, format="json")
             self.assertEqual(response.status_code, 200, response.data)
             return response.data["shipping_paise"]
 
@@ -927,7 +949,7 @@ class StoreAPITests(TestCase):
         self.assertEqual(shipping("tamilnadu"), 4900)
         self.assertEqual(shipping("TAMIL  NADU"), 4900)
         self.assertEqual(shipping("Kerala"), 9900)
-        # A quote taken before the address is entered must not under-charge.
+        # A quote taken before the state is chosen must not under-charge.
         self.assertEqual(shipping(""), 9900)
 
         # An explicit zero is a deliberate free home-state rate, not an unset one.
@@ -935,6 +957,21 @@ class StoreAPITests(TestCase):
         settings.save()
         self.assertEqual(shipping("Tamil Nadu"), 0)
         self.assertEqual(shipping("Kerala"), 9900)
+
+    def test_order_still_requires_a_pincode(self):
+        # The bag prices without one, but a parcel cannot be addressed without it.
+        response = self.client.post("/api/v1/checkout/quote/", {
+            "items": [{"productId": "linen-shirt", "option": "M", "quantity": 1}], "state": "Tamil Nadu",
+        }, format="json")
+        self.assertEqual(response.status_code, 200, response.data)
+
+        response = self.client.post("/api/v1/orders/", {
+            "items": [{"productId": "linen-shirt", "option": "M", "quantity": 1}],
+            "name": "A Shopper", "phone": "9876543210", "address": "1 Example Road",
+            "city": "Chennai", "state": "Tamil Nadu", "payment_method": "manual",
+        }, format="json", HTTP_IDEMPOTENCY_KEY="no-pincode-key")
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertIn("pincode", response.data)
 
     def test_weight_bands_price_their_own_category(self):
         """Filament is bought by the kilogram, so its delivery is priced by weight.
@@ -1092,7 +1129,7 @@ class StoreAPITests(TestCase):
         legacy = Order.objects.create(
             idempotency_key=uuid.uuid4(), request_hash="x", guest_name="Old Buyer",
             mobile="9998887777", street_address="1 Old Road", city="Chennai",
-            state="Tamil Nadu", pincode="600001", payment_method="cod",
+            state="Tamil Nadu", pincode="600001", payment_method="manual",
             subtotal_paise=1000, discount_paise=0, shipping_paise=0, total_paise=1000)
         self.assertIsNone(legacy.customer_id)
         self.client.post("/api/v1/orders/", {**self.payload, "phone": "9998887777"},
@@ -1157,7 +1194,7 @@ class StoreAPITests(TestCase):
         self.client.force_authenticate(user)
         payments = self.client.get("/api/v1/staff/payment-summary/")
         self.assertEqual(payments.status_code, 200)
-        self.assertEqual(payments.data["breakdown"]["cod_due"]["count"], 1)
+        self.assertEqual(payments.data["breakdown"]["pending"]["count"], 1)
         self.assertNotIn("key_secret", payments.data["razorpay"])
         self.assertEqual(self.client.get('/api/v1/staff/products/?search=YV-LIN-M').data['count'], 1)
         self.assertEqual(self.client.get('/api/v1/staff/products/?category=Shirts&status=active').data['count'], 1)
@@ -1173,6 +1210,9 @@ class StoreAPITests(TestCase):
         self.assertEqual(self.client.get('/api/v1/staff/orders/?search=600001').data['count'], 1)
         self.assertEqual(self.client.get('/api/v1/staff/orders/?status=delivered').data['count'], 0)
         self.assertEqual(self.client.get('/api/v1/staff/orders/?status=invalid').status_code, 400)
+        # Nothing moves until the money is in: staff record the reference first.
+        self.assertEqual(self.client.post(f"/api/v1/staff/orders/{order.id}/record-manual-payment/",
+                                          {"reference": "NEFT/2026/5521"}, format="json").status_code, 200)
         for target in ["confirmed", "processing", "packed"]:
             result = self.client.post(f"/api/v1/staff/orders/{order.id}/transition/", {"status": target}, format="json")
             self.assertEqual(result.status_code, 200, result.data)
@@ -1180,7 +1220,6 @@ class StoreAPITests(TestCase):
         self.assertEqual(shipped.status_code, 200, shipped.data)
         delivered = self.client.post(f"/api/v1/staff/orders/{order.id}/transition/", {"status": "delivered"}, format="json")
         self.assertEqual(delivered.status_code, 200, delivered.data)
-        self.assertEqual(self.client.post(f"/api/v1/staff/orders/{order.id}/collect_cod/").status_code, 200)
         payments = self.client.get("/api/v1/staff/payment-summary/")
         self.assertEqual(payments.data["breakdown"]["paid"]["count"], 1)
         summary = self.client.get(f"/api/v1/staff/orders/{order.id}/invoice/")

@@ -34,18 +34,18 @@ CUSTOMERS = [
 
 # status, payment_method, payment_status, how many days ago, weight
 PLAN = [
-    ("delivered", "online", "paid", 41), ("delivered", "cod", "paid", 38),
-    ("delivered", "manual", "paid", 34), ("delivered", "cod", "paid", 30),
+    ("delivered", "online", "paid", 41), ("delivered", "manual", "paid", 38),
+    ("delivered", "manual", "paid", 34), ("delivered", "manual", "paid", 30),
     ("delivered", "online", "paid", 27), ("delivered", "online", "paid", 24),
-    ("delivered", "cod", "paid", 21), ("delivered", "online", "paid", 18),
-    ("delivered", "online", "paid", 16), ("delivered", "cod", "paid", 13),
+    ("delivered", "manual", "paid", 21), ("delivered", "online", "paid", 18),
+    ("delivered", "online", "paid", 16), ("delivered", "manual", "paid", 13),
     ("delivered", "online", "paid", 11), ("returned", "online", "paid", 20),
     ("refunded", "online", "refunded", 26), ("cancelled", "online", "failed", 15),
-    ("shipped", "online", "paid", 6), ("shipped", "cod", "cod_due", 5),
-    ("packed", "online", "paid", 4), ("packed", "cod", "cod_due", 3),
-    ("processing", "online", "paid", 3), ("confirmed", "cod", "cod_due", 2),
-    ("confirmed", "manual", "paid", 2), ("placed", "cod", "cod_due", 1),
-    ("placed", "online", "pending", 1), ("placed", "cod", "cod_due", 0),
+    ("shipped", "online", "paid", 6), ("shipped", "manual", "paid", 5),
+    ("packed", "online", "paid", 4), ("packed", "manual", "paid", 3),
+    ("processing", "online", "paid", 3), ("confirmed", "manual", "paid", 2),
+    ("confirmed", "manual", "paid", 2), ("placed", "manual", "pending", 1),
+    ("placed", "online", "pending", 1), ("placed", "manual", "pending", 0),
 ]
 
 

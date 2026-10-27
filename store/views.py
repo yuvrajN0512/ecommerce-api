@@ -923,7 +923,10 @@ class StaffOrderViewSet(viewsets.ReadOnlyModelViewSet):
             if payment not in Order.PaymentStatus.values:
                 raise ValidationError({"payment": "Invalid payment status filter."})
             queryset = queryset.filter(payment_status=payment)
-            if payment == Order.PaymentStatus.COD_DUE:
+            # Money still owed stops being owed once the order is called off.
+            # This guarded "COD due" before that status was retired; pending is
+            # where an unpaid order sits now, so the exclusion moved with it.
+            if payment == Order.PaymentStatus.PENDING:
                 queryset = queryset.exclude(status__in=[Order.Status.CANCELLED, Order.Status.REFUNDED])
         if method := params.get("method", "").strip():
             if method not in Order.PaymentMethod.values:
@@ -1003,23 +1006,14 @@ class StaffOrderViewSet(viewsets.ReadOnlyModelViewSet):
     def bulk_capture(self, request):
         """Record payment for the selected orders, by whatever means each one allows.
 
-        A delivered COD order is marked collected. An online order is re-checked
-        against Razorpay and marked paid only if the provider reports a capture.
+        An online order is re-checked against Razorpay and marked paid only if
+        the provider reports a capture. Anything collected outside the store is
+        recorded on the order itself, with its reference.
         """
         captured, skipped = [], []
         for order in self._selected(request):
             if order.payment_status == Order.PaymentStatus.PAID:
                 skipped.append({"number": order.number, "reason": "Already paid."})
-                continue
-            if order.payment_method == Order.PaymentMethod.COD:
-                if order.status != Order.Status.DELIVERED or order.payment_status != Order.PaymentStatus.COD_DUE:
-                    skipped.append({"number": order.number, "reason": "COD is collected once the order is delivered."})
-                    continue
-                order.payment_status = Order.PaymentStatus.PAID
-                order.paid_at = timezone.now()
-                order.save(update_fields=["payment_status", "paid_at", "updated_at"])
-                queue_notification(order, "payment_received")
-                captured.append({"number": order.number, "amount_paise": order.total_paise})
                 continue
             if order.payment_method == Order.PaymentMethod.MANUAL or not order.razorpay_order_id:
                 skipped.append({"number": order.number, "reason": "Record a manual payment on the order, with its reference."})
@@ -1133,17 +1127,6 @@ class StaffOrderViewSet(viewsets.ReadOnlyModelViewSet):
         return Response(self.get_serializer(order).data)
 
     @action(detail=True, methods=["post"])
-    def collect_cod(self, request, pk=None):
-        order = self.get_object()
-        if order.payment_method != Order.PaymentMethod.COD or order.status != Order.Status.DELIVERED or order.payment_status != Order.PaymentStatus.COD_DUE:
-            raise ValidationError({"payment_status": "Only delivered, unpaid COD orders can be marked collected."})
-        order.payment_status = Order.PaymentStatus.PAID
-        order.paid_at = timezone.now()
-        order.save(update_fields=["payment_status", "paid_at", "updated_at"])
-        queue_notification(order, "payment_received")
-        return Response(self.get_serializer(order).data)
-
-    @action(detail=True, methods=["post"])
     @transaction.atomic
     def ship_manually(self, request, pk=None):
         """Record a shipment handed to a courier by hand.
@@ -1165,7 +1148,9 @@ class StaffOrderViewSet(viewsets.ReadOnlyModelViewSet):
             raise ValidationError({"tracking_url": "A tracking link must start with http:// or https://."})
         if order.status not in {Order.Status.CONFIRMED, Order.Status.PROCESSING, Order.Status.PACKED, Order.Status.SHIPPED}:
             raise ValidationError({"status": "Confirm and prepare the order before shipping it."})
-        if order.payment_method != Order.PaymentMethod.COD and order.payment_status != Order.PaymentStatus.PAID:
+        # Every method now pays before it ships. Cash on delivery was the one
+        # exception and it no longer exists.
+        if order.payment_status != Order.PaymentStatus.PAID:
             raise ValidationError({"payment": "Record the payment before shipping."})
         order.courier = courier
         order.tracking_number = tracking_number
@@ -1229,10 +1214,10 @@ class StaffReturnViewSet(viewsets.ReadOnlyModelViewSet):
         if item.status != ReturnRequest.Status.RECEIVED or item.refund_status:
             raise ValidationError({"status": "Receive the return before recording a refund."})
         order = item.order
-        if order.payment_method == Order.PaymentMethod.COD:
+        if order.payment_method == Order.PaymentMethod.MANUAL:
             reference = str(request.data.get("manual_reference", "")).strip()
             if not reference:
-                raise ValidationError({"manual_reference": "Record the manual COD refund reference."})
+                raise ValidationError({"manual_reference": "Record the reference for this manual refund."})
             item.refund_status = "processed"
             item.staff_note = f"Manual refund: {reference}"
             item.status = ReturnRequest.Status.REFUNDED
@@ -1419,7 +1404,7 @@ def staff_dashboard(request):
         "draft_products": Product.objects.filter(status=Product.Status.DRAFT).count(),
         "products_active": Product.objects.filter(status=Product.Status.ACTIVE).count(),
         "low_stock_variants": Variant.objects.filter(is_active=True, stock_on_hand__gt=0, stock_on_hand__lte=5).count(),
-        "cod_due_paise": Order.objects.filter(payment_status=Order.PaymentStatus.COD_DUE).exclude(status=Order.Status.CANCELLED).aggregate(total=Sum("total_paise"))["total"] or 0,
+        "unpaid_paise": Order.objects.filter(payment_status=Order.PaymentStatus.PENDING).exclude(status=Order.Status.CANCELLED).aggregate(total=Sum("total_paise"))["total"] or 0,
         "out_of_stock_variants": Variant.objects.filter(is_active=True, stock_on_hand=0).count(),
         "revenue_chart": revenue,
         "activity_chart": activity,
@@ -1436,7 +1421,7 @@ def staff_payment_summary(request):
     breakdown = {}
     for value, title in Order.PaymentStatus.choices:
         queryset = orders.filter(payment_status=value)
-        if value == Order.PaymentStatus.COD_DUE:
+        if value == Order.PaymentStatus.PENDING:
             queryset = queryset.exclude(status__in=[Order.Status.CANCELLED, Order.Status.REFUNDED])
         breakdown[value] = {
             "label": title,
