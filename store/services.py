@@ -106,6 +106,7 @@ def _weight_fees(lines, settings, state):
 
 def quote(data, lock=False):
     lines = _lines(data, lock=lock)
+    manual_required = any(v.product.is_preorder for v, _ in lines)
     subtotal = sum(v.price_paise * quantity for v, quantity in lines)
     settings = StoreSettings.current()
     state = data.get("state", "")
@@ -163,8 +164,12 @@ def quote(data, lock=False):
         "coupon_code": coupon_code,
         "shipping_paise": shipping,
         "total_paise": subtotal - discount + shipping,
-        "manual_available": settings.manual_payment_enabled,
-        "online_available": bool(os.getenv("RAZORPAY_KEY_ID") and os.getenv("RAZORPAY_KEY_SECRET")),
+        # A preorder is paid by arrangement with the team, so a cart holding one
+        # can only pay later -- even while the owner has pay later switched off
+        # for regular orders, or the preorder could never be bought.
+        "manual_required": manual_required,
+        "manual_available": manual_required or settings.manual_payment_enabled,
+        "online_available": not manual_required and bool(os.getenv("RAZORPAY_KEY_ID") and os.getenv("RAZORPAY_KEY_SECRET")),
     }, lines
 
 
@@ -183,9 +188,11 @@ def place_order(data, idempotency_key, customer=None):
         raise Conflict("Checkout has not been enabled by the store owner.")
     is_manual = data["payment_method"] == Order.PaymentMethod.MANUAL
     is_online = not is_manual
-    if is_manual and not settings.manual_payment_enabled:
-        raise ValidationError({"payment_method": "Pay later is currently unavailable."})
     priced, lines = quote(data, lock=True)
+    if priced["manual_required"] and not is_manual:
+        raise ValidationError({"payment_method": "Preorders are paid later. We will contact you soon."})
+    if is_manual and not priced["manual_available"]:
+        raise ValidationError({"payment_method": "Pay later is currently unavailable."})
     order = Order.objects.create(
         idempotency_key=idempotency_key, request_hash=fingerprint,
         customer=customer,
