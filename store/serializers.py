@@ -1,10 +1,17 @@
+import re
+
 from django.conf import settings
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.validators import URLValidator
 from django.db.models import Q
 from rest_framework import serializers
 
-from .models import BlogPost, Brand, Category, ContactMessage, Coupon, FaqEntry, HomeBanner, Order, OrderItem, Product, ReturnRequest, ServicePage, ShippingWeightRate, StoreSettings, Variant
+from .models import (BlogPost, Brand, Category, ContactMessage, Coupon, FaqEntry, HomeBanner, Order,
+                     OrderItem, PincodeServiceability, Product, ReturnRequest, ServicePage,
+                     DeliveryEstimateRule, DeliveryHoliday, LocalDeliverySettings, Shipment,
+                     ShipmentItem, ShipmentTrackingEvent, ShippingCarrier, ShippingPackage,
+                     ShippingProfile, ShippingProfileProduct, ShippingRate,
+                     ShippingZone, StoreLocation, StoreSettings, Variant)
 
 
 class PublicProductSerializer(serializers.ModelSerializer):
@@ -20,7 +27,7 @@ class PublicProductSerializer(serializers.ModelSerializer):
         model = Product
         fields = ["id", "name", "category", "brand", "price", "compare_at", "image", "gallery",
                   "options", "option_one_name", "option_two_name",
-                  "in_stock", "is_preorder", "featured", "show_in_latest", "tags", "description", "show_in_affordable"]
+                  "in_stock", "is_preorder", "is_reserve", "featured", "show_in_latest", "tags", "description", "show_in_affordable"]
 
     def get_price(self, product):
         prices = [v.price_paise for v in product.variants.all() if v.is_active]
@@ -47,6 +54,12 @@ class PublicProductSerializer(serializers.ModelSerializer):
         # still in the warehouse but are already sold, and damaged units are
         # on hand too. Testing on hand here would keep a sold-out product
         # looking buyable until the parcel physically left.
+        # A reserved product is ordered ahead of the stock, not out of it: the
+        # customer is asking us to hold one and pays by hand. Showing it sold
+        # out would refuse the very order Reserve exists to take, so it never
+        # reads as out of stock anywhere the storefront asks.
+        if product.is_reserve:
+            return True
         return any(v.is_active and v.available > 0 for v in product.variants.all())
 
     def get_options(self, product):
@@ -68,7 +81,8 @@ class PublicProductSerializer(serializers.ModelSerializer):
             "image": v.image_url,
             "gallery": v.gallery_urls or [],
             "price": v.price_paise / 100,
-            "in_stock": v.available > 0,
+            # Reserved: held to order, so each choice stays open. See get_in_stock.
+            "in_stock": product.is_reserve or v.available > 0,
             "sku": v.sku,
         } for v in product.variants.all() if v.is_active]
 
@@ -164,6 +178,16 @@ class QuoteInputSerializer(serializers.Serializer):
     pincode = serializers.RegexField(r"^[0-9]{6}$", required=False, allow_blank=True, error_messages={"invalid": "Enter exactly six digits."})
     state = serializers.CharField(max_length=100, required=False, allow_blank=True)
     coupon_code = serializers.CharField(max_length=40, required=False, allow_blank=True)
+    # Posted, driven round by the shop, or collected. Absent means posted, so a
+    # page that predates the other two still quotes and orders exactly as it did.
+    delivery_mode = serializers.ChoiceField(
+        choices=["ship", "local", "pickup"], required=False, allow_blank=True,
+    )
+    # Which counter, for the two modes that have one. Validated against what is
+    # actually on offer when the order is priced, not here: a location that
+    # exists is not the same as one that collects or drives to this address.
+    pickup_location = serializers.IntegerField(required=False, allow_null=True)
+    delivery_location = serializers.IntegerField(required=False, allow_null=True)
 
 
 class PlaceOrderSerializer(QuoteInputSerializer):
@@ -202,11 +226,16 @@ class AdminVariantSerializer(serializers.ModelSerializer):
 
 class AdminProductSerializer(serializers.ModelSerializer):
     image_url = StoredMediaURLField()
+    # Nullable so the editor can take a photograph back off a product. The
+    # field DRF builds from the model refuses both `null` and `""`, which left
+    # an uploaded primary image impossible to remove once saved: the only way
+    # out was to replace it with another file.
+    image = serializers.ImageField(required=False, allow_null=True)
     variants = AdminVariantSerializer(many=True, read_only=True)
 
     class Meta:
         model = Product
-        fields = ["id", "slug", "name", "category", "category_ref", "description", "brand", "brand_ref", "tags", "seo_title", "seo_description", "image", "image_url", "gallery_urls", "option_one_name", "option_two_name", "status", "featured", "show_in_latest", "show_in_affordable", "is_preorder", "variants", "created_at", "updated_at"]
+        fields = ["id", "slug", "name", "category", "category_ref", "description", "brand", "brand_ref", "tags", "seo_title", "seo_description", "image", "image_url", "gallery_urls", "option_one_name", "option_two_name", "status", "featured", "show_in_latest", "show_in_affordable", "is_preorder", "is_reserve", "variants", "created_at", "updated_at"]
         read_only_fields = ["created_at", "updated_at"]
 
     def validate(self, attrs):
@@ -222,46 +251,443 @@ class AdminProductSerializer(serializers.ModelSerializer):
             attrs["brand"] = attrs["brand_ref"].name if attrs["brand_ref"] else ""
         return attrs
 
+    def update(self, instance, validated_data):
+        """Clear the stored image when the editor sends `image: null`.
+
+        The column is NOT NULL, so the empty string is what "no photograph"
+        looks like here. The file itself is left on disk: dropping it from the
+        product is reversible by pointing at it again, deleting it is not.
+        """
+        if "image" in validated_data and validated_data["image"] is None:
+            validated_data["image"] = ""
+        return super().update(instance, validated_data)
 
 
-class AdminWeightRateSerializer(serializers.ModelSerializer):
+
+class AdminShippingProfileSerializer(serializers.ModelSerializer):
+    zone_count = serializers.IntegerField(source="zones.count", read_only=True)
+    product_count = serializers.IntegerField(source="assignments.count", read_only=True)
+
+    class Meta:
+        model = ShippingProfile
+        fields = ["id", "name", "description", "is_default", "is_active",
+                  "zone_count", "product_count", "created_at", "updated_at"]
+        read_only_fields = ["created_at", "updated_at"]
+
+    def validate_name(self, value):
+        name = value.strip()
+        if not name:
+            raise serializers.ValidationError("Name this profile.")
+        return name
+
+    def validate(self, attrs):
+        """The default profile is the catch-all, so it cannot be switched off.
+
+        Deactivating it would leave products that belong to no other profile
+        with no rules at all, which reads at checkout as "we do not deliver".
+        """
+        instance = self.instance
+        is_default = attrs.get("is_default", getattr(instance, "is_default", False))
+        is_active = attrs.get("is_active", getattr(instance, "is_active", True))
+        if is_default and not is_active:
+            raise serializers.ValidationError(
+                {"is_active": "The default profile covers every unassigned product, so it stays active."}
+            )
+        return attrs
+
+
+class AdminShippingZoneSerializer(serializers.ModelSerializer):
+    profile_name = serializers.CharField(source="profile.name", read_only=True)
+
+    class Meta:
+        model = ShippingZone
+        fields = ["id", "profile", "profile_name", "name", "country", "states", "cities",
+                  "pincodes", "is_fallback", "is_active", "created_at", "updated_at"]
+        read_only_fields = ["created_at", "updated_at"]
+
+    def validate_name(self, value):
+        name = value.strip()
+        if not name:
+            raise serializers.ValidationError("Name this zone.")
+        return name
+
+    @staticmethod
+    def _clean_list(values, field):
+        """Trim, drop blanks and refuse repeats inside one zone's own list."""
+        if not isinstance(values, list):
+            raise serializers.ValidationError({field: "Send a list."})
+        cleaned, seen = [], set()
+        for value in values:
+            text = str(value).strip()
+            if not text:
+                continue
+            key = text.casefold()
+            if key in seen:
+                raise serializers.ValidationError({field: f"{text} is listed twice."})
+            seen.add(key)
+            cleaned.append(text)
+        return cleaned
+
+    def validate(self, attrs):
+        """Keep two zones in one profile from claiming the same place.
+
+        A cart matching two zones would have two delivery prices and no rule for
+        choosing between them, so the overlap is refused at the point it is
+        written rather than guessed at during checkout. Zones in *different*
+        profiles may overlap freely: they govern different products.
+        """
+        instance = self.instance
+        profile = attrs.get("profile", getattr(instance, "profile", None))
+        states = self._clean_list(attrs.get("states", getattr(instance, "states", []) or []), "states")
+        cities = self._clean_list(attrs.get("cities", getattr(instance, "cities", []) or []), "cities")
+        pincodes = self._clean_list(attrs.get("pincodes", getattr(instance, "pincodes", []) or []), "pincodes")
+        for code in pincodes:
+            if not re.fullmatch(r"[0-9]{6}", code):
+                raise serializers.ValidationError({"pincodes": f"{code} is not a six-digit pincode."})
+        is_fallback = attrs.get("is_fallback", getattr(instance, "is_fallback", False))
+        # The fallback zone is defined by what it does not name, so it is the one
+        # zone allowed to name nothing.
+        if not states and not pincodes and not is_fallback:
+            raise serializers.ValidationError(
+                {"states": "A zone needs at least one state or pincode, "
+                           "or mark it as the fallback for everywhere else."}
+            )
+        if profile is not None:
+            siblings = ShippingZone.objects.filter(profile=profile)
+            if instance is not None:
+                siblings = siblings.exclude(pk=instance.pk)
+            folded = {StoreSettings.normalise_state(name) for name in states}
+            codes = set(pincodes)
+            for other in siblings:
+                clash = folded & {StoreSettings.normalise_state(name) for name in (other.states or [])}
+                if clash:
+                    raise serializers.ValidationError(
+                        {"states": f"{sorted(clash)[0].title()} is already in the {other.name} zone of this profile."}
+                    )
+                overlap = codes & {str(code).strip() for code in (other.pincodes or [])}
+                if overlap:
+                    raise serializers.ValidationError(
+                        {"pincodes": f"{sorted(overlap)[0]} is already in the {other.name} zone of this profile."}
+                    )
+        attrs["states"], attrs["cities"], attrs["pincodes"] = states, cities, pincodes
+        return attrs
+
+
+class AdminPincodeSerializer(serializers.ModelSerializer):
+    zone_name = serializers.CharField(source="zone.name", read_only=True)
+    serviceable = serializers.BooleanField(read_only=True)
+
+    class Meta:
+        model = PincodeServiceability
+        fields = ["id", "pincode", "city", "state", "country", "zone", "zone_name",
+                  "delivery_available", "estimated_days", "shipping_fee_override_paise",
+                  "note", "is_active", "serviceable", "created_at", "updated_at"]
+        read_only_fields = ["created_at", "updated_at"]
+
+    def validate_pincode(self, value):
+        code = str(value).strip()
+        if not re.fullmatch(r"[0-9]{6}", code):
+            raise serializers.ValidationError("Enter exactly six digits.")
+        return code
+
+
+class AdminShippingRateSerializer(serializers.ModelSerializer):
+    zone_name = serializers.CharField(source="zone.name", read_only=True)
     category_name = serializers.CharField(source="category.name", read_only=True)
 
     class Meta:
-        model = ShippingWeightRate
-        fields = ["id", "category", "category_name", "min_grams", "max_grams",
-                  "home_state_fee_paise", "standard_fee_paise"]
+        model = ShippingRate
+        fields = ["id", "zone", "zone_name", "name", "description", "kind", "amount_paise",
+                  "category", "category_name", "min_order_paise", "max_order_paise",
+                  "min_grams", "max_grams", "free_over_paise",
+                  "min_delivery_days", "max_delivery_days", "is_active",
+                  "created_at", "updated_at"]
+        read_only_fields = ["created_at", "updated_at"]
+
+    def validate_name(self, value):
+        name = value.strip()
+        if not name:
+            raise serializers.ValidationError("Name this rate.")
+        return name
 
     def validate(self, attrs):
-        """Refuse a band that cannot price anything, or that fights its neighbours.
+        def read(field, fallback=None):
+            return attrs.get(field, getattr(self.instance, field, fallback))
 
-        Overlapping bands would make the fee depend on which row happened to be
-        read first, so they are rejected rather than resolved silently.
-        """
-        def value(name):
-            if name in attrs:
-                return attrs[name]
-            return getattr(self.instance, name, None)
-
-        minimum, maximum = value("min_grams") or 0, value("max_grams")
-        if maximum is not None and maximum <= minimum:
-            raise serializers.ValidationError({"max_grams": "The upper weight must be above the lower one."})
-        category = value("category")
-        siblings = ShippingWeightRate.objects.filter(category=category)
-        if self.instance:
-            siblings = siblings.exclude(pk=self.instance.pk)
-        for other in siblings:
-            starts_before_other_ends = other.max_grams is None or minimum < other.max_grams
-            ends_after_other_starts = maximum is None or maximum > other.min_grams
-            if starts_before_other_ends and ends_after_other_starts:
-                raise serializers.ValidationError({"min_grams": f"This overlaps the band {other.min_grams} g and up."})
+        low, high = read("min_order_paise", 0) or 0, read("max_order_paise")
+        if high is not None and high <= low:
+            raise serializers.ValidationError(
+                {"max_order_paise": "The upper order value must be above the lower one."}
+            )
+        light, heavy = read("min_grams", 0) or 0, read("max_grams")
+        if heavy is not None and heavy <= light:
+            raise serializers.ValidationError(
+                {"max_grams": "The upper weight must be above the lower one."}
+            )
+        soonest, latest = read("min_delivery_days"), read("max_delivery_days")
+        if soonest is not None and latest is not None and latest < soonest:
+            raise serializers.ValidationError(
+                {"max_delivery_days": "The longest estimate cannot be shorter than the shortest."}
+            )
+        kind = read("kind", ShippingRate.Kind.FLAT)
+        if kind == ShippingRate.Kind.FREE and read("amount_paise", 0):
+            raise serializers.ValidationError(
+                {"amount_paise": "A free rate charges nothing. Set the amount to zero or choose a flat rate."}
+            )
         return attrs
+
+
+class AdminLocalDeliverySerializer(serializers.ModelSerializer):
+    class Meta:
+        model = LocalDeliverySettings
+        fields = ["id", "location", "is_enabled", "zone_name", "radius", "radius_unit",
+                  "pincodes", "minimum_order_paise", "delivery_charge_paise", "free_over_paise",
+                  "estimated_time", "instructions"]
+
+    def validate_pincodes(self, value):
+        if not isinstance(value, list):
+            raise serializers.ValidationError("Send a list of pincodes.")
+        cleaned, seen = [], set()
+        for item in value:
+            code = str(item).strip()
+            if not code:
+                continue
+            if not re.fullmatch(r"[0-9]{6}", code):
+                raise serializers.ValidationError(f"{code} is not a six-digit pincode.")
+            if code in seen:
+                raise serializers.ValidationError(f"{code} is listed twice.")
+            seen.add(code)
+            cleaned.append(code)
+        return cleaned
+
+    def validate(self, attrs):
+        """Switched on with nowhere to drive to serves nobody, so say so.
+
+        Nothing here measures distance: a radius is recorded for the day a
+        geocoding service is configured, and until then the pincode list is the
+        whole of the eligibility test. Accepting a radius alone would look like
+        a working rule and quietly offer local delivery to no one.
+        """
+        enabled = attrs.get("is_enabled", getattr(self.instance, "is_enabled", False))
+        pincodes = attrs.get("pincodes", getattr(self.instance, "pincodes", []) or [])
+        if enabled and not pincodes:
+            raise serializers.ValidationError({"pincodes":
+                "List the pincodes you deliver to. A radius alone is recorded but not "
+                "measured yet, so it would offer local delivery to nobody."})
+        free_over = attrs.get("free_over_paise", getattr(self.instance, "free_over_paise", None))
+        minimum = attrs.get("minimum_order_paise", getattr(self.instance, "minimum_order_paise", 0))
+        if free_over is not None and minimum and free_over < minimum:
+            raise serializers.ValidationError({"free_over_paise":
+                "Free delivery below the minimum order can never apply."})
+        return attrs
+
+
+class AdminStoreLocationSerializer(serializers.ModelSerializer):
+    local_delivery = AdminLocalDeliverySerializer(read_only=True)
+
+    class Meta:
+        model = StoreLocation
+        fields = ["id", "name", "address", "city", "state", "pincode", "contact_phone",
+                  "is_default_origin", "is_pickup_enabled", "pickup_hours",
+                  "pickup_instructions", "pickup_ready_hours", "is_active",
+                  "local_delivery", "created_at", "updated_at"]
+        read_only_fields = ["created_at", "updated_at"]
+
+    def validate_name(self, value):
+        name = value.strip()
+        if not name:
+            raise serializers.ValidationError("Name this location.")
+        return name
+
+    def validate(self, attrs):
+        """A counter customers are sent to needs an address to be sent to."""
+        def read(field, fallback=None):
+            return attrs.get(field, getattr(self.instance, field, fallback))
+
+        if read("is_pickup_enabled", False) and not str(read("address", "") or "").strip():
+            raise serializers.ValidationError(
+                {"address": "Add the address before offering collection from here."}
+            )
+        pincode = str(read("pincode", "") or "").strip()
+        if pincode and not re.fullmatch(r"[0-9]{6}", pincode):
+            raise serializers.ValidationError({"pincode": "Enter exactly six digits."})
+        return attrs
+
+
+class AdminShippingPackageSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = ShippingPackage
+        fields = ["id", "name", "kind", "length_cm", "width_cm", "height_cm", "dimension_unit",
+                  "empty_weight_grams", "weight_unit", "is_default", "is_active",
+                  "created_at", "updated_at"]
+        read_only_fields = ["created_at", "updated_at"]
+
+    def validate_name(self, value):
+        name = value.strip()
+        if not name:
+            raise serializers.ValidationError("Name this package.")
+        return name
+
+    def validate(self, attrs):
+        """A box with a side of nothing is not a box.
+
+        Checked for real packages only: an envelope has no meaningful height and
+        a custom entry may be a placeholder the owner is still measuring.
+        """
+        def read(field, fallback=None):
+            return attrs.get(field, getattr(self.instance, field, fallback))
+
+        if read("kind", ShippingPackage.Kind.BOX) == ShippingPackage.Kind.BOX:
+            sides = [read("length_cm", 0) or 0, read("width_cm", 0) or 0, read("height_cm", 0) or 0]
+            if any(side <= 0 for side in sides):
+                raise serializers.ValidationError(
+                    {"length_cm": "Give a box its length, width and height."}
+                )
+        return attrs
+
+
+class AdminDeliveryHolidaySerializer(serializers.ModelSerializer):
+    class Meta:
+        model = DeliveryHoliday
+        fields = ["id", "date", "name"]
+
+
+class AdminDeliveryEstimateSerializer(serializers.ModelSerializer):
+    zone_name = serializers.CharField(source="zone.name", read_only=True)
+    open_weekdays = serializers.ListField(read_only=True)
+
+    class Meta:
+        model = DeliveryEstimateRule
+        fields = ["id", "zone", "zone_name", "processing_days", "min_transit_days",
+                  "max_transit_days", "cutoff_time", "working_days", "open_weekdays",
+                  "is_active", "created_at", "updated_at"]
+        read_only_fields = ["created_at", "updated_at"]
+
+    def validate_working_days(self, value):
+        if not isinstance(value, list):
+            raise serializers.ValidationError("Send a list of weekday numbers.")
+        days = []
+        for item in value:
+            try:
+                day = int(item)
+            except (TypeError, ValueError):
+                raise serializers.ValidationError(f"{item!r} is not a weekday number.")
+            if not 0 <= day <= 6:
+                raise serializers.ValidationError("Weekdays run 0 (Monday) to 6 (Sunday).")
+            days.append(day)
+        return sorted(set(days))
+
+    def validate(self, attrs):
+        def read(field, fallback=None):
+            return attrs.get(field, getattr(self.instance, field, fallback))
+
+        soonest, latest = read("min_transit_days", 0) or 0, read("max_transit_days", 0) or 0
+        if latest < soonest:
+            raise serializers.ValidationError(
+                {"max_transit_days": "The longest transit cannot be shorter than the shortest."}
+            )
+        # Saved with no open days at all, every date this rule produced would be
+        # unreachable, so the estimate would promise a day that never comes.
+        if "working_days" in attrs and attrs["working_days"] == []:
+            raise serializers.ValidationError(
+                {"working_days": "Choose at least one day the shop is open."}
+            )
+        zone = read("zone")
+        clash = DeliveryEstimateRule.objects.filter(zone=zone)
+        if self.instance is not None:
+            clash = clash.exclude(pk=self.instance.pk)
+        if clash.exists():
+            raise serializers.ValidationError(
+                {"zone": f"{zone.name if zone else 'The shop'} already has an estimate rule. "
+                         "Edit that one instead."}
+            )
+        return attrs
+
+
+class AdminShippingCarrierSerializer(serializers.ModelSerializer):
+    is_connected = serializers.BooleanField(read_only=True)
+
+    class Meta:
+        model = ShippingCarrier
+        fields = ["id", "name", "logo_url", "integration_type", "credentials_env",
+                  "supported_services", "tracking_url_template", "is_active",
+                  "is_connected", "created_at", "updated_at"]
+        read_only_fields = ["created_at", "updated_at"]
+
+    def validate_credentials_env(self, value):
+        """The *name* of an environment variable, never a secret.
+
+        Anything with a space or an equals sign in it is almost certainly a
+        pasted key, and a key in this column would be served straight back to
+        the admin page. Refused rather than stored.
+        """
+        name = value.strip()
+        if not name:
+            return ""
+        if not re.fullmatch(r"[A-Z0-9_]{3,80}", name):
+            raise serializers.ValidationError(
+                "Give the name of an environment variable, like SHIPROCKET_TOKEN, "
+                "not the key itself. Secrets are never stored here."
+            )
+        return name
+
+    def validate_tracking_url_template(self, value):
+        template = value.strip()
+        if not template:
+            return ""
+        if not template.startswith(("http://", "https://")):
+            raise serializers.ValidationError("A tracking link must start with http:// or https://.")
+        if "{tracking_number}" not in template:
+            raise serializers.ValidationError(
+                "Put {tracking_number} where the number belongs in the link."
+            )
+        return template
+
+
+class ShipmentItemSerializer(serializers.ModelSerializer):
+    sku = serializers.CharField(source="order_item.sku", read_only=True)
+    name = serializers.CharField(source="order_item.name", read_only=True)
+
+    class Meta:
+        model = ShipmentItem
+        fields = ["id", "order_item", "sku", "name", "quantity"]
+
+
+class ShipmentEventSerializer(serializers.ModelSerializer):
+    status_label = serializers.CharField(source="get_status_display", read_only=True)
+    recorded_by_name = serializers.CharField(source="recorded_by.username", read_only=True)
+
+    class Meta:
+        model = ShipmentTrackingEvent
+        fields = ["id", "status", "status_label", "note", "location", "occurred_at",
+                  "recorded_by_name", "created_at"]
+        read_only_fields = fields
+
+
+class AdminShipmentSerializer(serializers.ModelSerializer):
+    order_number = serializers.CharField(source="order.number", read_only=True)
+    status_label = serializers.CharField(source="get_status_display", read_only=True)
+    items = ShipmentItemSerializer(many=True, read_only=True)
+    events = ShipmentEventSerializer(many=True, read_only=True)
+    link = serializers.CharField(read_only=True)
+
+    class Meta:
+        model = Shipment
+        fields = ["id", "number", "order", "order_number", "status", "status_label",
+                  "carrier", "carrier_name", "package", "method", "tracking_number",
+                  "tracking_url", "link", "dispatched_at", "estimated_delivery_date",
+                  "delivered_at", "weight_grams", "cost_paise", "notes", "items", "events",
+                  "created_at", "updated_at"]
+        # The parcel's own state moves through its events, so that history can
+        # never be bypassed by writing the field directly.
+        read_only_fields = ["number", "order", "status", "carrier_name", "dispatched_at",
+                            "delivered_at", "created_at", "updated_at"]
 
 
 class AdminSettingsSerializer(serializers.ModelSerializer):
     class Meta:
         model = StoreSettings
-        fields = ["checkout_enabled", "manual_payment_enabled", "tax_policy_confirmed", "store_name", "standard_shipping_fee_paise", "home_state", "home_state_shipping_fee_paise", "free_shipping_threshold_paise", "contact_email", "contact_phone", "whatsapp_number", "whatsapp_message", "map_url", "gst_number", "footer_tagline", "store_address", "footer_payment_note", "faq_eyebrow", "faq_heading", "faq_intro", "faq_button_label", "faq_button_url", "blog_eyebrow", "blog_heading", "blog_intro", "blog_hero_url", "return_policy", "shipping_policy", "privacy_policy", "terms", "hidden_sections"]
+        fields = ["checkout_enabled", "manual_payment_enabled", "tax_policy_confirmed", "store_name", "home_state", "contact_email", "contact_phone", "whatsapp_number", "whatsapp_message", "map_url", "gst_number", "footer_tagline", "store_address", "footer_payment_note", "faq_eyebrow", "faq_heading", "faq_intro", "faq_button_label", "faq_button_url", "blog_eyebrow", "blog_heading", "blog_intro", "blog_hero_url", "return_policy", "shipping_policy", "privacy_policy", "terms", "hidden_sections"]
 
 
 class StockAdjustmentSerializer(serializers.Serializer):

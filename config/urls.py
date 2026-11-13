@@ -24,7 +24,16 @@ router.register("pages", views.StaffServicePageViewSet, basename="staff-pages")
 router.register("faqs", views.StaffFaqViewSet, basename="staff-faqs")
 router.register("enquiries", views.StaffEnquiryViewSet, basename="staff-enquiries")
 router.register("banners", views.StaffBannerViewSet, basename="staff-banners")
-router.register("weight-rates", views.StaffWeightRateViewSet, basename="staff-weight-rates")
+router.register("shipping-profiles", views.StaffShippingProfileViewSet, basename="staff-shipping-profiles")
+router.register("shipping-zones", views.StaffShippingZoneViewSet, basename="staff-shipping-zones")
+router.register("shipping-rates", views.StaffShippingRateViewSet, basename="staff-shipping-rates")
+router.register("locations", views.StaffStoreLocationViewSet, basename="staff-locations")
+router.register("packages", views.StaffShippingPackageViewSet, basename="staff-packages")
+router.register("carriers", views.StaffShippingCarrierViewSet, basename="staff-carriers")
+router.register("shipments", views.StaffShipmentViewSet, basename="staff-shipments")
+router.register("delivery-estimates", views.StaffDeliveryEstimateViewSet, basename="staff-delivery-estimates")
+router.register("holidays", views.StaffDeliveryHolidayViewSet, basename="staff-holidays")
+router.register("pincodes", views.StaffPincodeViewSet, basename="staff-pincodes")
 
 urlpatterns = [
     path("health/", views.health),
@@ -57,6 +66,7 @@ urlpatterns = [
     path("api/v1/categories/<slug:slug>/", views.CategoryPageDetail.as_view()),
     path("api/v1/checkout/quote/", views.checkout_quote),
     path("api/v1/orders/", views.checkout_order),
+    path("api/v1/shipping/serviceability/", views.pincode_serviceability),
     path("api/v1/contact/", views.contact_message),
     path("api/v1/policies/", views.store_policies),
     path("api/v1/payments/razorpay/verify/", views.verify_razorpay_payment),
@@ -76,6 +86,7 @@ urlpatterns = [
     path("api/v1/staff/customers/<str:mobile>/", views.staff_customer_detail),
     path("api/v1/staff/stock-history/", views.staff_stock_history),
     path("api/v1/staff/inventory-summary/", views.staff_inventory_summary),
+    path("api/v1/staff/shipping-report/", views.shipping_report),
     path("api/v1/staff/payment-summary/", views.staff_payment_summary),
     path("api/v1/staff/return-summary/", views.staff_return_summary),
     path("api/v1/staff/", include(router.urls)),

@@ -21,6 +21,13 @@ EMAIL_SUBJECTS = {
     "order_delivered": "Order {number} has been delivered",
     "order_cancelled": "Order {number} has been cancelled",
     "refund_processed": "Refund processed for order {number}",
+    # Fulfilment. These follow a parcel rather than the order as a whole, which
+    # is why an order with two boxes can raise the same one twice over its life
+    # and the outbox's unique constraint keeps it to one message.
+    "tracking_assigned": "Tracking for order {number}",
+    "order_out_for_delivery": "Order {number} is out for delivery",
+    "order_delivery_failed": "We could not deliver order {number}",
+    "order_delayed": "Order {number} is running late",
 }
 
 
@@ -169,11 +176,27 @@ def _order_email_html(order, event_type):
         "order_delivered": "Your order has been delivered.",
         "order_cancelled": "Your order has been cancelled.",
         "refund_processed": "Your refund has been issued.",
+        "tracking_assigned": "Your order can now be tracked.",
+        "order_out_for_delivery": "Your order is out for delivery today.",
+        "order_delivery_failed": "We tried to deliver your order.",
+        "order_delayed": "Your order is taking longer than we said.",
     }.get(event_type, "An update on your order.")
+    # Every message about a parcel in motion carries the number, because the
+    # first question a customer asks any of them is "where is it".
     tracking = (
         f"<p>Tracking number: <strong>{escape(order.tracking_number)}</strong></p>"
-        if event_type == "order_shipped" and order.tracking_number else ""
+        if order.tracking_number and event_type in {
+            "order_shipped", "tracking_assigned", "order_out_for_delivery",
+            "order_delivery_failed", "order_delayed",
+        } else ""
     )
+    if event_type == "order_delivery_failed":
+        tracking += ("<p>Nobody was available, so the courier will try again. "
+                     "There is nothing you need to do.</p>")
+    if event_type == "order_delayed" and order.estimated_delivery_date:
+        tracking += (f"<p>We expected it with you by "
+                     f"{escape(order.estimated_delivery_date.strftime('%d %B'))}. "
+                     "We are sorry it is late and are chasing the courier.</p>")
     if (event_type == "order_placed" and order.payment_method == "manual"
             and order.payment_status == "pending"):
         tracking += ("<p>You chose to pay later. Our team will call or message you on "

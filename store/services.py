@@ -11,7 +11,10 @@ from django.utils import timezone
 from rest_framework.exceptions import APIException, ValidationError
 
 from .integrations import create_razorpay_order
-from .models import Coupon, NotificationEvent, Order, OrderItem, Product, ShippingWeightRate, StockMovement, StoreSettings, Variant
+from .models import (Coupon, NotificationEvent, Order, OrderItem, Product, StockMovement,
+                     StoreLocation, StoreSettings, Variant)
+from .calendar import as_iso
+from .shipping import delivery_modes, price_for_mode, quote_shipping
 
 
 class Conflict(APIException):
@@ -72,36 +75,29 @@ def _lines(data, lock=False):
         # Available, not on hand: units already committed to an unshipped order
         # are still physically here but are spoken for, and damaged stock is
         # counted on hand too. Selling against either would oversell.
-        if (sellable := variant.available) < quantity:
+        # A reserved product is ordered ahead of the stock rather than out of
+        # it, so the oversell guard does not apply: the storefront shows it as
+        # available and refusing here would reject the order Reserve exists to
+        # take. `Variant.available` floors at zero, so the extra commitment
+        # shows up as committed units and never as a negative count.
+        if not variant.product.is_reserve and (sellable := variant.available) < quantity:
             raise Conflict(f"Only {sellable} units remain for {variant.sku}.")
         lines.append((variant, quantity))
     return lines
 
 
 
-def _weight_fees(lines, settings, state):
-    """The delivery fee each weight-priced category contributes, by category id.
+def _estimate_date(priced, key):
+    """One date out of the quote, or None when no rule promised one."""
+    estimate = priced.get("delivery_estimate")
+    return estimate.get(key) if estimate else None
 
-    A category is weight-priced only while it has bands. Its lines are weighed
-    together and the band covering that weight sets the fee. A weight no band
-    covers returns nothing for that category, so it falls back to the flat rate
-    below rather than being priced at zero.
-    """
-    grams = {}
-    for variant, quantity in lines:
-        category_id = variant.product.category_ref_id
-        if category_id is None:
-            continue
-        grams[category_id] = grams.get(category_id, 0) + variant.weight_grams * quantity
-    if not grams:
-        return {}
-    fees = {}
-    rates = ShippingWeightRate.objects.filter(category_id__in=grams)
-    for category_id, weight in grams.items():
-        band = next((rate for rate in rates if rate.category_id == category_id and rate.covers(weight)), None)
-        if band is not None:
-            fees[category_id] = band.fee_paise_for_state(settings, state)
-    return fees
+
+def _location_name(location_id):
+    if not location_id:
+        return ""
+    location = StoreLocation.objects.filter(pk=location_id).first()
+    return location.name[:160] if location else ""
 
 
 def quote(data, lock=False):
@@ -109,26 +105,25 @@ def quote(data, lock=False):
     subtotal = sum(v.price_paise * quantity for v, quantity in lines)
     settings = StoreSettings.current()
     state = data.get("state", "")
-    store_fee = settings.shipping_fee_paise_for_state(state)
-    # Delivery is priced per product type. A cart can hold several categories, so the
-    # dearest applicable rate carries the order: one parcel, one rate, and adding a
-    # small item never raises what a big one already costs. Categories without their
-    # own rate fall back to the store rate.
-    #
-    # A category can be priced by weight instead of by a flat figure -- filament and
-    # resin are bought by the kilogram. Its candidate fee comes from the band its own
-    # lines weigh, not the whole cart: a spool does not get dearer because a printer
-    # is in the basket beside it. Everything else is unchanged, including which rate
-    # wins.
-    weight_fees = _weight_fees(lines, settings, state)
-    line_fees = [
-        settings.category_fee_paise_for_state(variant.product.category_ref, state)
-        for variant, _ in lines
-        if variant.product.category_ref_id not in weight_fees
-    ]
-    candidates = [fee if fee is not None else store_fee for fee in line_fees] + list(weight_fees.values())
-    state_fee = max(candidates, default=store_fee)
-    shipping = 0 if settings.free_shipping_threshold_paise and subtotal >= settings.free_shipping_threshold_paise else state_fee
+    # One place decides delivery, for the admin and for checkout alike, so a
+    # configured price and a quoted price cannot drift. `fee_paise` is None when
+    # no rate covers this cart, which is a refusal to deliver rather than a free
+    # one -- place_order below turns it into a plain error.
+    # The basket may be posted, driven round by the shop, or collected, and the
+    # customer says which. An unrecognised mode is treated as posting rather
+    # than refused, so an older page that knows nothing of the other two still
+    # checks out exactly as it did.
+    mode = data.get("delivery_mode") or "ship"
+    location_id = data.get("pickup_location") or data.get("delivery_location")
+    chosen = price_for_mode(mode, lines, state, data.get("pincode", ""), subtotal,
+                            location_id=int(location_id) if str(location_id or "").isdigit() else None)
+    deliverable = chosen is not None
+    # Everything on offer, so the page can show the choice rather than guess it.
+    offered = delivery_modes(lines, state, data.get("pincode", ""), subtotal)
+    # A refusal still has to answer every key a caller reads, so it borrows the
+    # shape of the posted answer rather than inventing a shorter one.
+    delivery = chosen or {**offered["ship"], "mode": mode, "location_id": None}
+    shipping = delivery["fee_paise"] or 0
     discount = 0
     coupon_code = data.get("coupon_code", "").strip().upper()
     if coupon_code:
@@ -151,6 +146,7 @@ def quote(data, lock=False):
             discount = min(eligible, coupon.value)
         else:
             shipping = 0
+    has_reserve = any(variant.product.is_reserve for variant, _ in lines)
     return {
         "items": [
             {"productId": v.product.slug, "sku": v.sku, "name": v.product.name,
@@ -163,8 +159,35 @@ def quote(data, lock=False):
         "coupon_code": coupon_code,
         "shipping_paise": shipping,
         "total_paise": subtotal - discount + shipping,
-        "manual_available": settings.manual_payment_enabled,
-        "online_available": bool(os.getenv("RAZORPAY_KEY_ID") and os.getenv("RAZORPAY_KEY_SECRET")),
+        # What the shopper may choose between, and whether we deliver here at all.
+        "deliverable": deliverable,
+        "shipping_options": delivery["options"],
+        "shipping_zone": delivery["zone"],
+        # The profiles this basket splits across, so the admin and the shopper
+        # can both see why a cart is carrying two charges.
+        "groups": delivery["groups"],
+        # One entry per parcel: what carries it, from which zone, for how much
+        # and how long. This is what the checkout shows and what the order
+        # keeps a copy of.
+        "shipping_parcels": delivery["parcels"],
+        "shipping_method": delivery["method"],
+        "estimated_min_days": delivery["min_delivery_days"],
+        "estimated_max_days": delivery["max_delivery_days"],
+        "delivery_mode": delivery["mode"],
+        # Real dates, against the shop's working days, cutoff and holidays.
+        # None when no rule covers this order, which the page reads as "we have
+        # not promised a date" rather than inventing one.
+        "delivery_estimate": as_iso(delivery.get("estimate")),
+        "delivery_location_id": delivery.get("location_id"),
+        # Posting, the shop's own rounds and collection, each standing alone.
+        "delivery_options": offered,
+        # A reserved product is held, not sold over the counter: the money is
+        # collected by hand. Online is withdrawn for the whole cart, and manual
+        # is offered even where the shop has pay-later switched off, because
+        # ticking Reserve is itself the decision to collect this one by hand.
+        "manual_available": settings.manual_payment_enabled or has_reserve,
+        "online_available": (not has_reserve) and bool(os.getenv("RAZORPAY_KEY_ID") and os.getenv("RAZORPAY_KEY_SECRET")),
+        "reserve_required": has_reserve,
     }, lines
 
 
@@ -183,9 +206,25 @@ def place_order(data, idempotency_key, customer=None):
         raise Conflict("Checkout has not been enabled by the store owner.")
     is_manual = data["payment_method"] == Order.PaymentMethod.MANUAL
     is_online = not is_manual
-    if is_manual and not settings.manual_payment_enabled:
+    # Read straight off the requested products rather than from the priced
+    # quote: a cart that cannot be priced at all -- a line that has since sold
+    # out -- must still fail on the payment method first, as it always did.
+    has_reserve = Product.objects.filter(
+        slug__in={item["productId"] for item in data["items"]}, is_reserve=True
+    ).exists()
+    if is_manual and not (settings.manual_payment_enabled or has_reserve):
         raise ValidationError({"payment_method": "Pay later is currently unavailable."})
+    if is_online and has_reserve:
+        raise ValidationError({"payment_method": "This order holds a reserved product, which is paid once our team contacts you. Choose Pay later."})
     priced, lines = quote(data, lock=True)
+    # No rate covers this cart, so the shop has not set a price for delivering
+    # it. Refused here rather than written at zero, which would ship it free.
+    if not priced["deliverable"]:
+        if (data.get("delivery_mode") or "ship") != "ship":
+            raise ValidationError({"delivery_mode": "That delivery option is no longer available. "
+                                                    "Choose another before placing the order."})
+        raise ValidationError({"pincode": "We cannot deliver this order to that address yet. "
+                                          "Please contact us and we will arrange it."})
     order = Order.objects.create(
         idempotency_key=idempotency_key, request_hash=fingerprint,
         customer=customer,
@@ -203,6 +242,20 @@ def place_order(data, idempotency_key, customer=None):
         subtotal_paise=priced["subtotal_paise"], discount_paise=priced["discount_paise"],
         coupon_code=priced["coupon_code"], shipping_paise=priced["shipping_paise"],
         total_paise=priced["total_paise"],
+        # Copied as text from the quote just taken under lock, so the order
+        # keeps what it was actually charged and promised even after the rate
+        # behind it is renamed, repriced or deleted.
+        shipping_method=priced["shipping_method"][:160],
+        shipping_zone_name=priced["shipping_zone"][:160],
+        delivery_mode=priced["delivery_mode"],
+        pickup_location_id=priced["delivery_location_id"],
+        # Copied as text for the same reason as the courier method above: a
+        # counter that closes must not blank out where an old order said to go.
+        pickup_location_name=_location_name(priced["delivery_location_id"]),
+        estimated_min_days=priced["estimated_min_days"],
+        estimated_max_days=priced["estimated_max_days"],
+        estimated_dispatch_date=_estimate_date(priced, "dispatch_date"),
+        estimated_delivery_date=_estimate_date(priced, "latest_date"),
     )
     if priced["coupon_code"]:
         Coupon.objects.filter(code__iexact=priced["coupon_code"]).update(times_used=F("times_used") + 1)

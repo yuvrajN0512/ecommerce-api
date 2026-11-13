@@ -1,3 +1,6 @@
+import csv
+import io
+import re
 import uuid
 import json
 import hmac
@@ -25,9 +28,14 @@ from rest_framework.permissions import AllowAny, IsAdminUser
 from rest_framework.response import Response
 from rest_framework.throttling import AnonRateThrottle
 
-from .models import BlogPost, Brand, Category, ContactMessage, Coupon, FaqEntry, Customer, ShippingWeightRate, HomeBanner, NotificationEvent, Order, OrderItem, Product, ReturnRequest, ServicePage, StaffProfile, StockMovement, StoreSettings, Variant
+from .models import BlogPost, Brand, Category, ContactMessage, Coupon, FaqEntry, Customer, DeliveryEstimateRule, DeliveryHoliday, LocalDeliverySettings, PincodeServiceability, Shipment, ShippingCarrier, ShippingPackage, ShippingProfile, ShippingProfileProduct, ShippingRate, ShippingZone, StoreLocation, HomeBanner, NotificationEvent, Order, OrderItem, Product, ReturnRequest, ServicePage, StaffProfile, StockMovement, StoreSettings, Variant
 from .integrations import fetch_razorpay_order, fetch_razorpay_order_payments, fetch_razorpay_payment, refund_razorpay_payment, razorpay_keys, verify_payment_signature, verify_webhook_signature
-from .serializers import (AdminOrderSerializer, AdminWeightRateSerializer, AdminProductSerializer,
+from .serializers import (AdminOrderSerializer, AdminProductSerializer,
+                          AdminPincodeSerializer, AdminShippingProfileSerializer, AdminShippingRateSerializer, AdminShippingZoneSerializer,
+                          AdminLocalDeliverySerializer, AdminStoreLocationSerializer,
+                          AdminShippingPackageSerializer, AdminDeliveryHolidaySerializer,
+                          AdminDeliveryEstimateSerializer, AdminShipmentSerializer,
+                          AdminShippingCarrierSerializer,
                           AdminSettingsSerializer, AdminVariantSerializer,
                           AdminBlogPostSerializer, AdminBrandSerializer, AdminFaqSerializer, AdminCategorySerializer, AdminContactMessageSerializer, AdminCouponSerializer, AdminBannerSerializer, AdminReturnSerializer,
                           AdminServicePageSerializer, PublicServicePageSerializer,
@@ -35,6 +43,9 @@ from .serializers import (AdminOrderSerializer, AdminWeightRateSerializer, Admin
                           ContactMessageSerializer, QuoteInputSerializer, StockAdjustmentSerializer)
 from .permissions import ALL_PERMISSIONS, CATALOGUE, ROLES, StaffPermission, permissions_for_user, require_permission
 from .customer_auth import current_customer, enforce_csrf
+from .calendar import as_iso, estimate_for
+from .fulfilment import (FulfilmentError, create_shipment, record_event,
+                         remaining_to_ship, set_tracking)
 from .services import Conflict, adjust_stock, change_order_status, mark_order_paid, place_order, quote, release_unpaid_order, queue_notification, restock_return, set_incoming, status_route
 
 
@@ -265,6 +276,148 @@ class ContactThrottle(AnonRateThrottle):
 
     scope = "contact"
     rate = "10/hour"
+
+
+@api_view(["GET"])
+@permission_classes([IsAdminUser])
+@require_permission("reports.view")
+def shipping_report(request):
+    """What delivery cost, what it earned, and how long it took.
+
+    Two different populations, counted separately on purpose:
+
+    * **Parcels** are counted by when they were packed, because that is when the
+      work happened and what a warehouse week is measured by.
+    * **Money** is counted on *paid* orders placed in the window, because an
+      unpaid order has collected nothing and counting it would flatter the
+      figure.
+
+    Neither average invents data. Delivery time is measured only over parcels
+    that actually arrived and carry both timestamps, and carrier cost only over
+    parcels whose bill has been entered -- both report how many they covered, so
+    a figure resting on three parcels cannot be mistaken for the month.
+    """
+    today = timezone.localdate()
+    try:
+        start = (datetime.strptime(request.query_params["from"], "%Y-%m-%d").date()
+                 if request.query_params.get("from") else today - timedelta(days=29))
+        end = (datetime.strptime(request.query_params["to"], "%Y-%m-%d").date()
+               if request.query_params.get("to") else today)
+    except ValueError:
+        raise ValidationError({"from": "Use dates written as YYYY-MM-DD."})
+    if end < start:
+        raise ValidationError({"to": "The end of the range cannot be before its start."})
+    if (end - start).days > 366:
+        raise ValidationError({"from": "Ask for a year at a time or less."})
+
+    # Inclusive of both ends, in the shop's own timezone.
+    window = (timezone.make_aware(datetime.combine(start, time.min)),
+              timezone.make_aware(datetime.combine(end, time.max)))
+
+    parcels = Shipment.objects.filter(created_at__range=window)
+    carrier = request.query_params.get("carrier")
+    if carrier and carrier.isdigit():
+        parcels = parcels.filter(carrier_id=int(carrier))
+    zone = (request.query_params.get("zone") or "").strip()
+    if zone:
+        parcels = parcels.filter(order__shipping_zone_name=zone)
+    wanted = request.query_params.get("status")
+    if wanted in dict(Shipment.Status.choices):
+        parcels = parcels.filter(status=wanted)
+
+    counts = {row["status"]: row["n"] for row in
+              parcels.values("status").annotate(n=Count("id"))}
+    in_flight = sum(counts.get(state, 0) for state in Shipment.IN_FLIGHT)
+
+    # Only parcels that genuinely arrived, and only where both ends are known.
+    arrived = parcels.filter(status=Shipment.Status.DELIVERED,
+                             dispatched_at__isnull=False, delivered_at__isnull=False)
+    spans = [(row.delivered_at - row.dispatched_at).total_seconds() / 86400
+             for row in arrived.only("dispatched_at", "delivered_at")]
+    average_days = round(sum(spans) / len(spans), 1) if spans else None
+
+    billed = parcels.filter(cost_paise__isnull=False)
+    carrier_cost = billed.aggregate(total=Sum("cost_paise"))["total"] or 0
+
+    # Money is the customer's side, so it follows paid orders, not parcels.
+    paid = Order.objects.filter(created_at__range=window,
+                                payment_status=Order.PaymentStatus.PAID)
+    if zone:
+        paid = paid.filter(shipping_zone_name=zone)
+    collected = paid.aggregate(total=Sum("shipping_paise"))["total"] or 0
+
+    by_carrier = [
+        {"carrier": row["carrier_name"] or "Not recorded", "parcels": row["n"],
+         "cost_paise": row["cost"] or 0}
+        for row in parcels.values("carrier_name")
+                          .annotate(n=Count("id"), cost=Sum("cost_paise"))
+                          .order_by("-n")
+    ]
+    by_zone = [
+        {"zone": row["order__shipping_zone_name"] or "Not recorded", "parcels": row["n"]}
+        for row in parcels.values("order__shipping_zone_name")
+                          .annotate(n=Count("id")).order_by("-n")
+    ]
+
+    return Response({
+        "range": {"from": start.isoformat(), "to": end.isoformat()},
+        "shipments": {
+            "total": parcels.count(),
+            "pending": counts.get(Shipment.Status.PENDING, 0) + counts.get(Shipment.Status.READY, 0),
+            "in_flight": in_flight,
+            "delivered": counts.get(Shipment.Status.DELIVERED, 0),
+            "failed": counts.get(Shipment.Status.FAILED, 0),
+            "returned": counts.get(Shipment.Status.RETURNED, 0),
+        },
+        "delivery_time": {
+            # Elapsed days, not working days: this is what the customer waited.
+            "average_days": average_days,
+            "measured_over": len(spans),
+        },
+        "money": {
+            "collected_paise": collected,
+            "collected_over_orders": paid.count(),
+            "carrier_cost_paise": carrier_cost,
+            "cost_known_for": billed.count(),
+            # Only meaningful while every parcel's bill is in, so the count
+            # above travels with it rather than being left to be assumed.
+            "margin_paise": collected - carrier_cost,
+        },
+        "by_carrier": by_carrier,
+        "by_zone": by_zone,
+    })
+
+
+@api_view(["GET"])
+@permission_classes([AllowAny])
+def pincode_serviceability(request):
+    """Whether the shop delivers to a pincode, for the storefront to ask before checkout.
+
+    Silent about everything except delivery. A shopper typing a pincode has no
+    business learning which zone it sits in, what the shop normally charges, or
+    how the table is organised, so the answer carries only what they asked.
+
+    An unlisted pincode is serviceable. The table holds exceptions, not a
+    whitelist: a shop that has entered nothing still delivers everywhere its
+    zones reach, which is how this behaves before any row exists.
+    """
+    code = (request.query_params.get("pincode") or "").strip()
+    if not re.fullmatch(r"[0-9]{6}", code):
+        return Response({"pincode": code, "valid": False,
+                         "detail": "Enter a six-digit pincode."}, status=400)
+    row = PincodeServiceability.objects.filter(pincode=code).first()
+    if row is None:
+        return Response({"pincode": code, "valid": True, "serviceable": True,
+                         "city": "", "state": "", "estimated_days": None})
+    return Response({
+        "pincode": code,
+        "valid": True,
+        "serviceable": row.serviceable,
+        "city": row.city,
+        "state": row.state,
+        "estimated_days": row.estimated_days if row.serviceable else None,
+        "detail": row.note if not row.serviceable else "",
+    })
 
 
 @api_view(["POST"])
@@ -854,15 +1007,418 @@ class StaffCouponViewSet(StaffModelViewSet):
         return Response(priced)
 
 
-class StaffWeightRateViewSet(StaffModelViewSet):
-    """Weight bands for delivery, managed from Shipping and delivery."""
+class StaffShippingProfileViewSet(StaffModelViewSet):
+    """Delivery rule sets, managed from Shipping and delivery."""
+
+    permission_classes = [StaffPermission]
+    required_permission = "shipping.rates"
+    permission_map = {key: "shipping.rates" for key in
+                      ("list", "retrieve", "create", "update", "partial_update", "destroy", "products", "assign")}
+    queryset = ShippingProfile.objects.all().prefetch_related("zones", "assignments")
+    serializer_class = AdminShippingProfileSerializer
+
+    def destroy(self, request, *args, **kwargs):
+        """The default profile stays, because everything unassigned lives in it."""
+        profile = self.get_object()
+        if profile.is_default:
+            raise ValidationError(
+                {"is_default": "This is the default profile and cannot be deleted. "
+                               "Make another profile the default first."}
+            )
+        return super().destroy(request, *args, **kwargs)
+
+    @action(detail=True, methods=["get"])
+    def products(self, request, pk=None):
+        """The products filed under this profile.
+
+        The default profile answers with what it actually governs: everything
+        nobody else has claimed. Those products have no row of their own, so
+        they are read as the complement rather than listed from the table.
+        """
+        profile = self.get_object()
+        if profile.is_default:
+            rows = Product.objects.filter(shipping_assignment__isnull=True)
+        else:
+            rows = Product.objects.filter(shipping_assignment__profile=profile)
+        rows = rows.order_by("name")
+        search = (request.query_params.get("search") or "").strip()
+        if search:
+            rows = rows.filter(Q(name__icontains=search) | Q(slug__icontains=search))
+        return Response({"count": rows.count(), "results": [
+            {"id": p.id, "slug": p.slug, "name": p.name, "category": p.category}
+            for p in rows[:200]
+        ]})
+
+    @action(detail=True, methods=["post"], url_path="assign")
+    @transaction.atomic
+    def assign(self, request, pk=None):
+        """Move products into this profile, or back to the default.
+
+        Moving to the default deletes the row rather than writing one, so the
+        table only ever holds the exceptions. A product already somewhere else
+        is moved, not refused: the assignment is one-to-one, and the owner
+        picking a new home for it is them saying where it belongs now.
+        """
+        profile = self.get_object()
+        ids = request.data.get("product_ids")
+        if not isinstance(ids, list) or not ids:
+            raise ValidationError({"product_ids": "Choose at least one product."})
+        products = list(Product.objects.filter(id__in=ids))
+        if len(products) != len(set(ids)):
+            raise ValidationError({"product_ids": "One of those products no longer exists."})
+        if profile.is_default:
+            ShippingProfileProduct.objects.filter(product__in=products).delete()
+            moved = len(products)
+        else:
+            moved = 0
+            for product in products:
+                ShippingProfileProduct.objects.update_or_create(
+                    product=product, defaults={"profile": profile},
+                )
+                moved += 1
+        return Response({"moved": moved, "profile": profile.name})
+
+
+class StaffShippingZoneViewSet(StaffModelViewSet):
+    """Where a profile delivers. Overlaps are refused by the serializer."""
 
     permission_classes = [StaffPermission]
     required_permission = "shipping.rates"
     permission_map = {key: "shipping.rates" for key in
                       ("list", "retrieve", "create", "update", "partial_update", "destroy")}
-    queryset = ShippingWeightRate.objects.all().select_related("category")
-    serializer_class = AdminWeightRateSerializer
+    queryset = ShippingZone.objects.all().select_related("profile")
+    serializer_class = AdminShippingZoneSerializer
+
+    def get_queryset(self):
+        rows = super().get_queryset()
+        profile = self.request.query_params.get("profile")
+        if profile and profile.isdigit():
+            rows = rows.filter(profile_id=int(profile))
+        return rows
+
+
+class StaffShippingRateViewSet(StaffModelViewSet):
+    """What delivery costs inside a zone."""
+
+    permission_classes = [StaffPermission]
+    required_permission = "shipping.rates"
+    permission_map = {key: "shipping.rates" for key in
+                      ("list", "retrieve", "create", "update", "partial_update", "destroy")}
+    queryset = ShippingRate.objects.all().select_related("zone", "category")
+    serializer_class = AdminShippingRateSerializer
+
+    def get_queryset(self):
+        rows = super().get_queryset()
+        zone = self.request.query_params.get("zone")
+        if zone and zone.isdigit():
+            rows = rows.filter(zone_id=int(zone))
+        return rows
+
+
+class StaffStoreLocationViewSet(StaffModelViewSet):
+    """Counters and warehouses: where stock leaves from, and where it is collected."""
+
+    permission_classes = [StaffPermission]
+    required_permission = "shipping.rates"
+    permission_map = {key: "shipping.rates" for key in
+                      ("list", "retrieve", "create", "update", "partial_update", "destroy",
+                       "local_delivery")}
+    queryset = StoreLocation.objects.all().select_related("local_delivery")
+    serializer_class = AdminStoreLocationSerializer
+
+    def destroy(self, request, *args, **kwargs):
+        """A location an order was collected from stays, so history keeps its place."""
+        location = self.get_object()
+        if location.orders.exists():
+            raise ValidationError(
+                {"detail": "Orders were collected from here, so this location cannot be deleted. "
+                           "Switch it off instead and it stops being offered."}
+            )
+        return super().destroy(request, *args, **kwargs)
+
+    @action(detail=True, methods=["get", "put", "patch"], url_path="local-delivery")
+    def local_delivery(self, request, pk=None):
+        """The shop's own rounds from this location, read or written in one place."""
+        location = self.get_object()
+        settings = getattr(location, "local_delivery", None)
+        if request.method == "GET":
+            if settings is None:
+                return Response({"location": location.id, "is_enabled": False, "pincodes": []})
+            return Response(AdminLocalDeliverySerializer(settings).data)
+        serializer = AdminLocalDeliverySerializer(
+            settings, data={**request.data, "location": location.id},
+            partial=request.method == "PATCH" and settings is not None,
+        )
+        serializer.is_valid(raise_exception=True)
+        serializer.save(location=location)
+        return Response(serializer.data)
+
+
+class StaffShippingPackageViewSet(StaffModelViewSet):
+    """The boxes the shop packs into."""
+
+    permission_classes = [StaffPermission]
+    required_permission = "shipping.rates"
+    permission_map = {key: "shipping.rates" for key in
+                      ("list", "retrieve", "create", "update", "partial_update", "destroy")}
+    queryset = ShippingPackage.objects.all()
+    serializer_class = AdminShippingPackageSerializer
+
+
+class StaffDeliveryHolidayViewSet(StaffModelViewSet):
+    """Days nothing leaves the shop, shared by every estimate."""
+
+    permission_classes = [StaffPermission]
+    required_permission = "shipping.rates"
+    permission_map = {key: "shipping.rates" for key in
+                      ("list", "retrieve", "create", "update", "partial_update", "destroy")}
+    queryset = DeliveryHoliday.objects.all()
+    serializer_class = AdminDeliveryHolidaySerializer
+
+    def get_queryset(self):
+        """Past holidays are history; the editor only shows what is still ahead."""
+        rows = super().get_queryset()
+        if (self.request.query_params.get("all") or "") != "1":
+            rows = rows.filter(date__gte=timezone.localdate())
+        return rows
+
+
+class StaffDeliveryEstimateViewSet(StaffModelViewSet):
+    """How long the shop takes, counted in working days."""
+
+    permission_classes = [StaffPermission]
+    required_permission = "shipping.rates"
+    permission_map = {key: "shipping.rates" for key in
+                      ("list", "retrieve", "create", "update", "partial_update", "destroy",
+                       "preview")}
+    queryset = DeliveryEstimateRule.objects.all().select_related("zone")
+    serializer_class = AdminDeliveryEstimateSerializer
+
+    @action(detail=True, methods=["get"])
+    def preview(self, request, pk=None):
+        """What an order placed right now would be promised under this rule.
+
+        The owner is setting dates for other people, so showing the dates
+        themselves beats asking them to count weekends and holidays in their
+        head and trust that the code agrees.
+        """
+        rule = self.get_object()
+        return Response(as_iso(estimate_for(rule.zone)) or {})
+
+
+class StaffShippingCarrierViewSet(StaffModelViewSet):
+    """Couriers the shop hands parcels to. Records, not integrations."""
+
+    permission_classes = [StaffPermission]
+    required_permission = "shipping.rates"
+    permission_map = {key: "shipping.rates" for key in
+                      ("list", "retrieve", "create", "update", "partial_update", "destroy",
+                       "test_connection")}
+    queryset = ShippingCarrier.objects.all()
+    serializer_class = AdminShippingCarrierSerializer
+
+    def destroy(self, request, *args, **kwargs):
+        carrier = self.get_object()
+        if carrier.shipments.exists():
+            raise ValidationError(
+                {"detail": "Parcels went out with this courier, so it cannot be deleted. "
+                           "Switch it off and it stops being offered."}
+            )
+        return super().destroy(request, *args, **kwargs)
+
+    @action(detail=True, methods=["post"], url_path="test-connection")
+    def test_connection(self, request, pk=None):
+        """Says plainly that nothing is connected, rather than faking a success.
+
+        No carrier integration is written. A green tick here would be a lie the
+        owner only discovers when a real booking fails.
+        """
+        carrier = self.get_object()
+        return Response({
+            "connected": False,
+            "detail": f"No integration is written for {carrier.name} yet. Parcels are booked "
+                      "by hand and their tracking numbers typed in.",
+        })
+
+
+class StaffShipmentViewSet(StaffModelViewSet):
+    """Parcels, their contents and everything that happened to them."""
+
+    permission_classes = [StaffPermission]
+    required_permission = "shipping.book"
+    permission_map = {
+        "list": "shipping.book", "retrieve": "shipping.book", "create": "shipping.book",
+        "update": "shipping.book", "partial_update": "shipping.book", "destroy": "shipping.book",
+        "event": "shipping.book", "outstanding": "shipping.book",
+    }
+    queryset = (Shipment.objects.all()
+                .select_related("order", "carrier", "package")
+                .prefetch_related("items__order_item", "events__recorded_by"))
+    serializer_class = AdminShipmentSerializer
+
+    def get_queryset(self):
+        rows = super().get_queryset()
+        order = self.request.query_params.get("order")
+        if order and order.isdigit():
+            rows = rows.filter(order_id=int(order))
+        status_filter = self.request.query_params.get("status")
+        if status_filter in dict(Shipment.Status.choices):
+            rows = rows.filter(status=status_filter)
+        return rows
+
+    def create(self, request, *args, **kwargs):
+        """Pack a parcel. Contents are checked against what is left to send."""
+        order = get_object_or_404(Order, pk=request.data.get("order"))
+        lines = request.data.get("lines")
+        if lines is not None and not isinstance(lines, dict):
+            raise ValidationError({"lines": "Send a map of order item id to quantity."})
+        carrier = None
+        if request.data.get("carrier"):
+            carrier = get_object_or_404(ShippingCarrier, pk=request.data["carrier"])
+        package = None
+        if request.data.get("package"):
+            package = get_object_or_404(ShippingPackage, pk=request.data["package"])
+        try:
+            shipment = create_shipment(
+                order,
+                lines={int(k): int(v) for k, v in lines.items()} if lines else None,
+                carrier=carrier, package=package,
+                method=str(request.data.get("method", "")),
+                tracking_number=str(request.data.get("tracking_number", "")),
+                tracking_url=str(request.data.get("tracking_url", "")),
+                notes=str(request.data.get("notes", "")),
+                user=request.user,
+            )
+        except FulfilmentError as problem:
+            raise ValidationError({"detail": str(problem)})
+        return Response(self.get_serializer(shipment).data, status=status.HTTP_201_CREATED)
+
+    def perform_update(self, serializer):
+        """Saving a tracking number for the first time tells the customer."""
+        before = self.get_object().tracking_number
+        shipment = serializer.save()
+        if shipment.tracking_number and not before:
+            # Written again through the service so the message is raised in one
+            # place, whichever screen typed the number in.
+            shipment.tracking_number = ""
+            set_tracking(shipment, serializer.validated_data.get("tracking_number", ""),
+                         user=self.request.user)
+
+    @action(detail=True, methods=["post"])
+    def event(self, request, pk=None):
+        """Record what the courier said, and let the order follow if it should."""
+        shipment = self.get_object()
+        wanted = request.data.get("status")
+        if wanted not in dict(Shipment.Status.choices):
+            raise ValidationError({"status": "That is not a shipment status."})
+        try:
+            shipment = record_event(
+                shipment, wanted,
+                note=str(request.data.get("note", ""))[:240],
+                location=str(request.data.get("location", ""))[:120],
+                user=request.user,
+            )
+        except FulfilmentError as problem:
+            raise ValidationError({"detail": str(problem)})
+        return Response(self.get_serializer(shipment).data)
+
+    @action(detail=False, methods=["get"])
+    def outstanding(self, request):
+        """What is still unpacked on an order, so the editor can offer it."""
+        order = get_object_or_404(Order, pk=request.query_params.get("order"))
+        left = remaining_to_ship(order)
+        return Response({"order": order.id, "number": order.number, "lines": [
+            {"order_item": line.id, "sku": line.sku, "name": line.name,
+             "ordered": line.quantity, "remaining": left.get(line.id, 0)}
+            for line in order.items.all()
+        ]})
+
+
+class StaffPincodeViewSet(StaffModelViewSet):
+    """Pincode exceptions: somewhere not served, slower, or priced differently."""
+
+    permission_classes = [StaffPermission]
+    required_permission = "shipping.rates"
+    permission_map = {key: "shipping.rates" for key in
+                      ("list", "retrieve", "create", "update", "partial_update", "destroy", "bulk_import")}
+    queryset = PincodeServiceability.objects.all().select_related("zone")
+    serializer_class = AdminPincodeSerializer
+
+    def get_queryset(self):
+        rows = super().get_queryset()
+        search = (self.request.query_params.get("search") or "").strip()
+        if search:
+            rows = rows.filter(
+                Q(pincode__startswith=search) | Q(city__icontains=search) | Q(state__icontains=search)
+            )
+        available = self.request.query_params.get("delivery_available")
+        if available in {"true", "false"}:
+            rows = rows.filter(delivery_available=available == "true")
+        zone = self.request.query_params.get("zone")
+        if zone and zone.isdigit():
+            rows = rows.filter(zone_id=int(zone))
+        return rows
+
+    @action(detail=False, methods=["post"], url_path="bulk-import")
+    @transaction.atomic
+    def bulk_import(self, request):
+        """Load a CSV of pincodes, updating the ones already here.
+
+        Reported row by row rather than refused wholesale: a thousand-line file
+        with three bad rows is worth importing, and the staff member needs to
+        know which three. Nothing is written unless the file parses, because a
+        half-loaded table is harder to reason about than none.
+        """
+        upload = request.FILES.get("file")
+        if upload is None:
+            raise ValidationError({"file": "Choose a CSV file to import."})
+        if upload.size > 2 * 1024 * 1024:
+            raise ValidationError({"file": "Keep the file under 2 MB."})
+        try:
+            text = upload.read().decode("utf-8-sig")
+        except UnicodeDecodeError:
+            raise ValidationError({"file": "Save the file as UTF-8 CSV and try again."})
+        reader = csv.DictReader(io.StringIO(text))
+        if not reader.fieldnames or "pincode" not in {name.strip().lower() for name in reader.fieldnames}:
+            raise ValidationError(
+                {"file": "The first row must name the columns, and one of them must be 'pincode'."}
+            )
+        created = updated = 0
+        errors = []
+        for number, row in enumerate(reader, start=2):
+            clean = {(key or "").strip().lower(): (value or "").strip() for key, value in row.items()}
+            code = clean.get("pincode", "")
+            if not re.fullmatch(r"[0-9]{6}", code):
+                errors.append(f"Row {number}: '{code}' is not a six-digit pincode.")
+                continue
+            fields = {
+                "city": clean.get("city", ""),
+                "state": clean.get("state", ""),
+                "note": clean.get("note", "")[:180],
+            }
+            available = clean.get("delivery_available", "")
+            if available:
+                fields["delivery_available"] = available.lower() in {"1", "true", "yes", "y"}
+            days = clean.get("estimated_days", "")
+            if days:
+                if not days.isdigit():
+                    errors.append(f"Row {number}: estimated_days '{days}' is not a whole number.")
+                    continue
+                fields["estimated_days"] = int(days)
+            override = clean.get("shipping_fee_override", "")
+            if override:
+                try:
+                    fields["shipping_fee_override_paise"] = int(round(float(override) * 100))
+                except ValueError:
+                    errors.append(f"Row {number}: shipping_fee_override '{override}' is not a number.")
+                    continue
+            _, made = PincodeServiceability.objects.update_or_create(pincode=code, defaults=fields)
+            created += 1 if made else 0
+            updated += 0 if made else 1
+        if errors and not (created or updated):
+            raise ValidationError({"file": errors[:20]})
+        return Response({"created": created, "updated": updated, "errors": errors[:20],
+                         "error_count": len(errors)})
 
 
 class StaffBannerViewSet(StaffModelViewSet):
@@ -1156,6 +1712,23 @@ class StaffOrderViewSet(viewsets.ReadOnlyModelViewSet):
         order.tracking_number = tracking_number
         order.tracking_url = tracking_url
         order.save(update_fields=["courier", "tracking_number", "tracking_url", "updated_at"])
+        # The flat fields above are what this screen has always written, and the
+        # account page and invoices still read them. A Shipment is recorded
+        # beside them so one dispatch leaves one parcel with one history,
+        # whichever screen the dispatch was done from.
+        if not order.shipments.exists():
+            try:
+                shipment = create_shipment(
+                    order, carrier=ShippingCarrier.objects.filter(name__iexact=courier).first(),
+                    method=order.shipping_method, tracking_number=tracking_number,
+                    tracking_url=tracking_url, user=request.user,
+                )
+                record_event(shipment, Shipment.Status.SHIPPED,
+                             note=f"Dispatched by hand with {courier}", user=request.user,
+                             move_order=False)
+            except FulfilmentError:
+                # Nothing left to pack, which means a parcel already covers it.
+                pass
         if order.status != Order.Status.SHIPPED:
             order = change_order_status(order.pk, Order.Status.SHIPPED, tracking_number=tracking_number)
         return Response(self.get_serializer(order).data)
@@ -1320,8 +1893,9 @@ def _staff_row(person):
     }
 
 
-SHIPPING_SETTING_FIELDS = {"home_state", "home_state_shipping_fee_paise",
-                           "standard_shipping_fee_paise", "free_shipping_threshold_paise"}
+# Delivery pricing lives in Shipping and delivery now; only the home state
+# remains here, as a plain fact about the shop.
+SHIPPING_SETTING_FIELDS = {"home_state"}
 
 
 @api_view(["GET", "PATCH"])
