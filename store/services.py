@@ -102,6 +102,7 @@ def _location_name(location_id):
 
 def quote(data, lock=False):
     lines = _lines(data, lock=lock)
+    manual_required = any(v.product.is_preorder for v, _ in lines)
     subtotal = sum(v.price_paise * quantity for v, quantity in lines)
     settings = StoreSettings.current()
     state = data.get("state", "")
@@ -147,6 +148,7 @@ def quote(data, lock=False):
         else:
             shipping = 0
     has_reserve = any(variant.product.is_reserve for variant, _ in lines)
+    pay_by_hand = manual_required or has_reserve
     return {
         "items": [
             {"productId": v.product.slug, "sku": v.sku, "name": v.product.name,
@@ -181,12 +183,15 @@ def quote(data, lock=False):
         "delivery_location_id": delivery.get("location_id"),
         # Posting, the shop's own rounds and collection, each standing alone.
         "delivery_options": offered,
-        # A reserved product is held, not sold over the counter: the money is
-        # collected by hand. Online is withdrawn for the whole cart, and manual
-        # is offered even where the shop has pay-later switched off, because
-        # ticking Reserve is itself the decision to collect this one by hand.
-        "manual_available": settings.manual_payment_enabled or has_reserve,
-        "online_available": (not has_reserve) and bool(os.getenv("RAZORPAY_KEY_ID") and os.getenv("RAZORPAY_KEY_SECRET")),
+        # A preorder and a reserved product are both paid by arrangement with
+        # the team rather than over the counter, so either one withdraws online
+        # payment for the whole cart and offers manual even where the shop has
+        # pay-later switched off -- otherwise neither could be bought. They are
+        # reported separately because the checkout words them differently, and
+        # because only Reserve also sells ahead of the stock.
+        "manual_required": manual_required,
+        "manual_available": pay_by_hand or settings.manual_payment_enabled,
+        "online_available": (not pay_by_hand) and bool(os.getenv("RAZORPAY_KEY_ID") and os.getenv("RAZORPAY_KEY_SECRET")),
         "reserve_required": has_reserve,
     }, lines
 
@@ -209,11 +214,15 @@ def place_order(data, idempotency_key, customer=None):
     # Read straight off the requested products rather than from the priced
     # quote: a cart that cannot be priced at all -- a line that has since sold
     # out -- must still fail on the payment method first, as it always did.
-    has_reserve = Product.objects.filter(
-        slug__in={item["productId"] for item in data["items"]}, is_reserve=True
-    ).exists()
-    if is_manual and not (settings.manual_payment_enabled or has_reserve):
+    # Preorder and Reserve both mean the money is collected by hand, so either
+    # one refuses an online attempt and permits a manual one.
+    requested_slugs = {item["productId"] for item in data["items"]}
+    has_reserve = Product.objects.filter(slug__in=requested_slugs, is_reserve=True).exists()
+    has_preorder = Product.objects.filter(slug__in=requested_slugs, is_preorder=True).exists()
+    if is_manual and not (settings.manual_payment_enabled or has_reserve or has_preorder):
         raise ValidationError({"payment_method": "Pay later is currently unavailable."})
+    if is_online and has_preorder:
+        raise ValidationError({"payment_method": "Preorders are paid later. We will contact you soon."})
     if is_online and has_reserve:
         raise ValidationError({"payment_method": "This order holds a reserved product, which is paid once our team contacts you. Choose Pay later."})
     priced, lines = quote(data, lock=True)
