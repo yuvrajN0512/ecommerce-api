@@ -53,6 +53,16 @@ class SeoTests(TestCase):
         self.assertIn("Disallow: /staff", body)
         self.assertIn("Disallow: /checkout", body)
         self.assertIn("Sitemap: https://3devolution.in/sitemap.xml", body)
+        # Google renders the shop by fetching the public API; blocking all of
+        # it made every page render as "couldn't load the shop".
+        self.assertNotIn("Disallow: /api/\n", body)
+        self.assertIn("Disallow: /api/v1/staff/", body)
+        self.assertIn("Disallow: /api/v1/account/", body)
+
+    def test_api_responses_are_crawlable_but_not_indexed(self):
+        response = self.client.get("/api/v1/categories/")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response["X-Robots-Tag"], "noindex")
 
     def test_sitemap_lists_live_pages_only(self):
         BlogPost.objects.create(title="Choosing filament", slug="choosing-filament", status="published")

@@ -29,7 +29,8 @@ class StoreSessionMiddleware(SessionMiddleware):
 
 
 class CanonicalHostMiddleware:
-    """Moves a request on another name of the store (www.) to SITE_URL with a 301.
+    """Moves a request on another name of the store (www.) to SITE_URL with a 301,
+    and marks API responses noindex.
 
     Only names listed in SEO_REDIRECT_HOSTS are moved, so the container's own
     health check and the staging hosts are never redirected by accident.
@@ -44,4 +45,9 @@ class CanonicalHostMiddleware:
         host = request.META.get("HTTP_HOST", "").split(":")[0].lower()
         if settings.SITE_URL and host in settings.SEO_REDIRECT_HOSTS:
             return HttpResponsePermanentRedirect(settings.SITE_URL + request.get_full_path())
-        return self.get_response(request)
+        response = self.get_response(request)
+        # robots.txt lets crawlers fetch the public API so they can render the
+        # storefront; this keeps the raw JSON itself out of search results.
+        if request.path.startswith("/api/"):
+            response.headers.setdefault("X-Robots-Tag", "noindex")
+        return response

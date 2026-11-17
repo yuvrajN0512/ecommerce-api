@@ -41,7 +41,18 @@ ALTERNATE_NAMES = ["3devolution", "3devolution.in", "3D Evolution India"]
 # Pages that belong to one shopper or to staff. They render, but are never indexed.
 PRIVATE_PREFIXES = ("/checkout", "/account", "/bag", "/signin", "/staff")
 # Sitemap and robots both list these, so they are written once.
-PRIVATE_PATHS = ("/staff", "/checkout", "/account", "/bag", "/signin", "/api/", "/admin/")
+#
+# The public API is deliberately left crawlable. Google renders the storefront
+# by running its JavaScript, and that renderer obeys robots.txt for every fetch:
+# with all of /api/ disallowed it got "We couldn't load the shop" on every page
+# and filed the homepage as a soft 404. Only the API a shopper's or staff
+# member's own data passes through is closed. API responses carry
+# X-Robots-Tag: noindex (store.middleware), so the JSON is read, never listed.
+PRIVATE_PATHS = (
+    "/staff", "/checkout", "/account", "/bag", "/signin", "/admin/",
+    "/api/v1/staff/", "/api/v1/account/", "/api/v1/orders/", "/api/v1/checkout/",
+    "/api/v1/payments/", "/api/v1/returns/", "/api/v1/notifications/", "/api/v1/contact/",
+)
 
 POLICIES = {
     "privacy-policy": ("Privacy policy", "What 3D Evolution collects when you order, and what we do with it."),
