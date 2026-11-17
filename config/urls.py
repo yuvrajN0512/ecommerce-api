@@ -57,6 +57,7 @@ urlpatterns = [
     path("api/v1/products/", views.ProductList.as_view()),
     path("api/v1/products/<slug:slug>/", views.ProductDetail.as_view()),
     path("api/v1/banners/", views.BannerList.as_view()),
+    path("api/v1/locations/", views.public_locations),
     path("api/v1/brands/", views.BrandList.as_view()),
     path("api/v1/faqs/", views.FaqList.as_view()),
     path("api/v1/pages/", views.ServicePageList.as_view()),

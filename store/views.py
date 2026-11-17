@@ -100,6 +100,14 @@ class BannerList(generics.ListAPIView):
         return HomeBanner.objects.filter(is_active=True, placement=wanted)
 
 
+@api_view(["GET"])
+@permission_classes([AllowAny])
+def public_locations(request):
+    rows = StoreLocation.objects.filter(is_active=True, show_on_storefront=True)
+    fields = ("id", "name", "address", "city", "state", "pincode", "contact_phone", "contact_email", "map_url")
+    return Response(list(rows.values(*fields)))
+
+
 class CategoryPageList(generics.ListAPIView):
     permission_classes = [AllowAny]
     serializer_class = PublicCategorySerializer
@@ -447,6 +455,7 @@ def store_policies(request):
     settings = StoreSettings.current()
     return Response({
         "store_name": settings.store_name,
+        "favicon_url": settings.favicon_url,
         "contact_email": settings.contact_email,
         "contact_phone": settings.contact_phone,
         # Falls back to the published number, so turning the button on is one
@@ -610,7 +619,7 @@ VIDEO_SIGNATURES = {
     "webm": [(0, bytes.fromhex("1a45dfa3"))],
 }
 # Anyone who may edit something that carries a picture may upload one.
-UPLOAD_PERMISSIONS = {"products.edit", "categories.manage", "brands.manage", "content.manage", "blog.manage"}
+UPLOAD_PERMISSIONS = {"products.edit", "categories.manage", "brands.manage", "content.manage", "blog.manage", "settings.manage"}
 
 
 def save_uploaded_image(file, folder):

@@ -643,6 +643,9 @@ class StoreLocation(models.Model):
     state = models.CharField(max_length=100, blank=True)
     pincode = models.CharField(max_length=6, blank=True, validators=[pin_validator])
     contact_phone = models.CharField(max_length=20, blank=True)
+    contact_email = models.EmailField(blank=True)
+    map_url = models.URLField(blank=True)
+    show_on_storefront = models.BooleanField(default=False)
     # Dispatch happens from here unless another location is named. Exactly one
     # row may hold it, so there is never a question of where stock leaves from.
     is_default_origin = models.BooleanField(default=False)
@@ -763,6 +766,7 @@ class StoreSettings(models.Model):
     manual_payment_enabled = models.BooleanField(default=False)
     tax_policy_confirmed = models.BooleanField(default=False)
     store_name = models.CharField(max_length=80, default="3D Evolution")
+    favicon_url = models.URLField(blank=True)
     home_state = models.CharField(max_length=100, default="Tamil Nadu")
     contact_email = models.EmailField(blank=True)
     contact_phone = models.CharField(max_length=20, blank=True)
@@ -1368,6 +1372,7 @@ class HomeBanner(models.Model):
         OFFER = "offer", "Offer strip (above the hero)"
         HERO = "hero", "Hero carousel"
         PROMO = "promo", "Promotional banner"
+        POPUP = "popup", "Festival popup"
 
     class Slot(models.TextChoices):
         """Where a promotional banner sits on the homepage.

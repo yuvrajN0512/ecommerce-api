@@ -247,8 +247,10 @@ class AdminProductSerializer(serializers.ModelSerializer):
         maker does not keep the old name on the shelf. A product that still
         carries only typed text is left exactly as it is.
         """
-        if "brand_ref" in attrs:
-            attrs["brand"] = attrs["brand_ref"].name if attrs["brand_ref"] else ""
+        if attrs.get("brand_ref") is not None:
+            attrs["brand"] = attrs["brand_ref"].name
+        elif "brand_ref" in attrs and "brand" not in attrs:
+            attrs["brand"] = ""
         return attrs
 
     def update(self, instance, validated_data):
@@ -487,7 +489,7 @@ class AdminStoreLocationSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = StoreLocation
-        fields = ["id", "name", "address", "city", "state", "pincode", "contact_phone",
+        fields = ["id", "name", "address", "city", "state", "pincode", "contact_phone", "contact_email", "map_url", "show_on_storefront",
                   "is_default_origin", "is_pickup_enabled", "pickup_hours",
                   "pickup_instructions", "pickup_ready_hours", "is_active",
                   "local_delivery", "created_at", "updated_at"]
@@ -685,9 +687,11 @@ class AdminShipmentSerializer(serializers.ModelSerializer):
 
 
 class AdminSettingsSerializer(serializers.ModelSerializer):
+    favicon_url = StoredMediaURLField()
+
     class Meta:
         model = StoreSettings
-        fields = ["checkout_enabled", "manual_payment_enabled", "tax_policy_confirmed", "store_name", "home_state", "contact_email", "contact_phone", "whatsapp_number", "whatsapp_message", "map_url", "gst_number", "footer_tagline", "store_address", "footer_payment_note", "faq_eyebrow", "faq_heading", "faq_intro", "faq_button_label", "faq_button_url", "blog_eyebrow", "blog_heading", "blog_intro", "blog_hero_url", "return_policy", "shipping_policy", "privacy_policy", "terms", "hidden_sections"]
+        fields = ["checkout_enabled", "manual_payment_enabled", "tax_policy_confirmed", "store_name", "favicon_url", "home_state", "contact_email", "contact_phone", "whatsapp_number", "whatsapp_message", "map_url", "gst_number", "footer_tagline", "store_address", "footer_payment_note", "faq_eyebrow", "faq_heading", "faq_intro", "faq_button_label", "faq_button_url", "blog_eyebrow", "blog_heading", "blog_intro", "blog_hero_url", "return_policy", "shipping_policy", "privacy_policy", "terms", "hidden_sections"]
 
 
 class StockAdjustmentSerializer(serializers.Serializer):
@@ -901,6 +905,10 @@ class AdminBannerSerializer(serializers.ModelSerializer):
         fields = "__all__"
 
     def validate(self, attrs):
+        # The editor writes an uploaded media URL. Retire any legacy ImageField
+        # when that URL is changed so deleted or replaced artwork cannot return.
+        if self.instance and "image_url" in attrs and "image" not in attrs:
+            attrs["image"] = ""
         placement = attrs.get("placement", getattr(self.instance, "placement", HomeBanner.Placement.HERO))
         image = attrs.get("image", getattr(self.instance, "image", None))
         image_url = attrs.get("image_url", getattr(self.instance, "image_url", ""))
