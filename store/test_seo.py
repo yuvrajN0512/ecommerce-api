@@ -3,9 +3,10 @@ import re
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from django.core.cache import cache
 from django.test import RequestFactory, TestCase, override_settings
 
-from .models import BlogPost, Category, Product, ServicePage, Variant
+from .models import BlogPost, Category, Product, ServicePage, StoreLocation, Variant
 from .seo import frontend_shell
 
 SHELL = """<!doctype html>
@@ -22,6 +23,8 @@ SHELL = """<!doctype html>
 @override_settings(SITE_URL="https://3devolution.in")
 class SeoTests(TestCase):
     def setUp(self):
+        # sitemap.xml is cached for an hour; one test's must not answer another's.
+        cache.clear()
         self.category = Category.objects.create(name="3D Printer", slug="3d-printer", is_active=True)
         self.product = Product.objects.create(
             slug="bambu-a1", name="Bambu Lab A1", category="3D Printer", category_ref=self.category,
@@ -116,3 +119,63 @@ class SeoTests(TestCase):
         _, html = self.render("/product/bambu-a1")
         self.assertNotIn("<script>alert(1)", html)
         self.assertNotIn("</title><script>", html)
+
+    def test_old_shopify_addresses_move_permanently_to_their_new_pages(self):
+        BlogPost.objects.create(title="Choosing filament", slug="choosing-filament", status="published")
+        ServicePage.objects.create(menu="about", slug="about", title="About us", status="published")
+        Category.objects.create(name="Filament", slug="filament", is_active=True)
+        for old, new in (
+            ("/products/bambu-a1", "/product/bambu-a1"),
+            ("/collections/3d-printer/products/bambu-a1", "/product/bambu-a1"),
+            ("/products/secret-draft", "/shop"),
+            ("/collections/3d-printer", "/category/3d-printer"),
+            ("/collections/bambulab", "/category/3d-printer"),
+            ("/collections/tinkerx-petg", "/category/filament"),
+            ("/collections/gone-forever", "/shop"),
+            ("/collections/all", "/shop"),
+            ("/pages/about-us", "/about"),
+            ("/pages/contact", "/contact"),
+            ("/blogs/news/choosing-filament", "/blog/choosing-filament"),
+            ("/blogs/news", "/blog"),
+            ("/policies/refund-policy", "/policies/returns"),
+            ("/home", "/"),
+            ("/shop/", "/shop"),
+        ):
+            response, _ = self.render(old)
+            self.assertEqual(response.status_code, 301, old)
+            self.assertEqual(response["Location"], new, old)
+        response, _ = self.render("/search?q=pla")
+        self.assertEqual(response["Location"], "/shop?q=pla")
+        response, _ = self.render("/pages/never-existed")
+        self.assertEqual(response.status_code, 404)
+
+    def test_location_page_is_indexed_with_each_visible_branch(self):
+        StoreLocation.objects.create(name="Tirunelveli", address="5, Kamaraj Colony", city="Tirunelveli",
+                                     state="Tamil Nadu", pincode="627002", show_on_storefront=True)
+        StoreLocation.objects.create(name="Warehouse", city="Chennai", show_on_storefront=False)
+        response, html = self.render("/location")
+        self.assertEqual(response.status_code, 200)
+        stores = [item for item in self.json_ld(html) if item["@type"] == "Store"]
+        self.assertEqual(len(stores), 1)
+        self.assertEqual(stores[0]["address"]["postalCode"], "627002")
+        self.assertIn("<loc>https://3devolution.in/location</loc>", self.client.get("/sitemap.xml").content.decode())
+
+    def test_home_names_the_ways_people_search_for_the_store(self):
+        _, html = self.render("/")
+        site = next(item for item in self.json_ld(html) if item["@type"] == "WebSite")
+        self.assertIn("3devolution", site["alternateName"])
+        self.assertIn("3devolution.in", html.split('name="description"')[1].split(">")[0])
+
+    def test_search_console_verification_tag_is_written_when_configured(self):
+        _, html = self.render("/")
+        self.assertNotIn("google-site-verification", html)
+        with override_settings(GOOGLE_SITE_VERIFICATION="abc123"):
+            _, html = self.render("/")
+        self.assertIn('<meta name="google-site-verification" content="abc123">', html)
+
+    @override_settings(SEO_REDIRECT_HOSTS={"www.3devolution.in"}, ALLOWED_HOSTS=["3devolution.in", "www.3devolution.in"])
+    def test_www_moves_permanently_to_the_main_address(self):
+        response = self.client.get("/shop?q=pla", HTTP_HOST="www.3devolution.in", secure=True)
+        self.assertEqual(response.status_code, 301)
+        self.assertEqual(response["Location"], "https://3devolution.in/shop?q=pla")
+        self.assertEqual(self.client.get("/robots.txt", HTTP_HOST="3devolution.in", secure=True).status_code, 200)

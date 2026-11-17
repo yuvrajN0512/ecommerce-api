@@ -92,6 +92,8 @@ INSTALLED_APPS = [
 ]
 
 MIDDLEWARE = [
+    # First, so a request to www. is moved before anything else answers it.
+    "store.middleware.CanonicalHostMiddleware",
     "django.middleware.security.SecurityMiddleware",
     # WhiteNoise serves the admin's CSS and JS straight from the application, so
     # a deployment needs no separate web server for static files. It has to sit
@@ -198,6 +200,13 @@ SITE_URL = os.getenv("SITE_URL", "").strip().rstrip("/")
 # Set on the test environment: every page says noindex and robots.txt
 # disallows everything, so the staging copy never appears in search results.
 SEO_NOINDEX = flag("SEO_NOINDEX")
+# The token from Google Search Console's "HTML tag" verification method, i.e.
+# the content="..." part only. Unset writes no tag; DNS verification needs none.
+GOOGLE_SITE_VERIFICATION = os.getenv("GOOGLE_SITE_VERIFICATION", "").strip()
+# Other names this deployment answers on, e.g. www.3devolution.in. A request to
+# one is sent to SITE_URL with a 301, which search engines treat as "this moved
+# for good" and merge into the one address; a 302 tells them to keep both.
+SEO_REDIRECT_HOSTS = {host.lower() for host in csv("SEO_REDIRECT_HOSTS", "")}
 STORAGES = {
     "default": {"BACKEND": "django.core.files.storage.FileSystemStorage"},
     # Hashes each file's name and serves it compressed, so browsers can cache

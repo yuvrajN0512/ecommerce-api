@@ -1,5 +1,6 @@
 from django.conf import settings
 from django.contrib.sessions.middleware import SessionMiddleware
+from django.http import HttpResponsePermanentRedirect
 from django.utils.cache import patch_vary_headers
 
 
@@ -25,3 +26,22 @@ class StoreSessionMiddleware(SessionMiddleware):
                 patch_vary_headers(response, ("Cookie",))
             return response
         return super().process_response(request, response)
+
+
+class CanonicalHostMiddleware:
+    """Moves a request on another name of the store (www.) to SITE_URL with a 301.
+
+    Only names listed in SEO_REDIRECT_HOSTS are moved, so the container's own
+    health check and the staging hosts are never redirected by accident.
+    """
+
+    def __init__(self, get_response):
+        self.get_response = get_response
+
+    def __call__(self, request):
+        # The raw header, not get_host(): this runs before host validation and
+        # must not raise on a name it is only going to compare.
+        host = request.META.get("HTTP_HOST", "").split(":")[0].lower()
+        if settings.SITE_URL and host in settings.SEO_REDIRECT_HOSTS:
+            return HttpResponsePermanentRedirect(settings.SITE_URL + request.get_full_path())
+        return self.get_response(request)

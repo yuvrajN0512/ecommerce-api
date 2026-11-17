@@ -10,6 +10,11 @@ schema.org data all describe the page actually asked for.
 
 A product, category, post or page that does not exist answers 404 rather than
 200, so a crawler does not index a "not found" screen as a real page.
+
+The domain used to be a Shopify store, and Google still holds its addresses
+(/products/..., /collections/..., /pages/about-us). Those answer with a
+permanent redirect to the page that replaced them, so the ranking they built
+moves across instead of being thrown away as a 404.
 """
 import json
 import re
@@ -17,17 +22,21 @@ from functools import lru_cache
 from html import escape, unescape
 
 from django.conf import settings
-from django.http import HttpResponse
+from django.http import HttpResponse, HttpResponsePermanentRedirect
 from django.utils.html import strip_tags
 from django.views.decorators.cache import cache_page
 
-from .models import BlogPost, Category, Product, ServicePage, StoreSettings
+from .management.commands.import_3devolution import MENU, slugify
+from .models import BlogPost, Category, Product, ServicePage, StoreLocation, StoreSettings
 
 DEFAULT_DESCRIPTION = (
     "3D printers, resin printers, filament, resin and maker supplies, stocked and "
     "shipped across India by 3D Evolution."
 )
 DEFAULT_IMAGE = "/3d-evolution-logo.png"
+# How people type the name into a search box. Google reads these as the same
+# site as the store name, which is what puts the homepage first for them.
+ALTERNATE_NAMES = ["3devolution", "3devolution.in", "3D Evolution India"]
 
 # Pages that belong to one shopper or to staff. They render, but are never indexed.
 PRIVATE_PREFIXES = ("/checkout", "/account", "/bag", "/signin", "/staff")
@@ -40,6 +49,49 @@ POLICIES = {
     "shipping": ("Shipping and delivery", "What delivery costs, how long it takes, and what happens if a parcel goes wrong."),
     "returns": ("Returns and refunds", "When an order can be returned, and how a refund is made."),
 }
+
+
+# Shopify's own addresses, mapped onto this store's. Anything not listed here or
+# handled in legacy_redirect still 404s, so a mistyped address is not passed off
+# as the homepage.
+LEGACY_PATHS = {
+    "/home": "/", "/index": "/",
+    "/collections": "/shop", "/collections/all": "/shop", "/collections/frontpage": "/shop",
+    "/products": "/shop", "/search": "/shop", "/cart": "/bag",
+    "/pages/about": "/about", "/pages/about-us": "/about",
+    "/pages/contact": "/contact", "/pages/contact-us": "/contact",
+    "/policies/terms-of-service": "/policies/terms",
+    "/policies/shipping-policy": "/policies/shipping",
+    "/policies/refund-policy": "/policies/returns",
+}
+# Shopify collection handle -> the category that took it over. A brand or
+# material sub-collection lands on its range's page.
+LEGACY_COLLECTIONS = {handle: slugify(label) for handle, label, _ in MENU}
+LEGACY_COLLECTIONS.update({sub: slugify(label) for _, label, subs in MENU for sub in subs})
+
+
+def legacy_redirect(path):
+    """Where an address from the old Shopify store now lives, or None."""
+    if path in LEGACY_PATHS:
+        return LEGACY_PATHS[path]
+    parts = path.strip("/").split("/")
+    # /products/<handle> and /collections/<range>/products/<handle>: product
+    # slugs are the Shopify handles, so the same product is found by name.
+    if len(parts) in (2, 4) and parts[-2] == "products" and (len(parts) == 2 or parts[0] == "collections"):
+        handle = parts[-1]
+        live = Product.objects.filter(slug=handle, status=Product.Status.ACTIVE).exists()
+        return f"/product/{handle}" if live else "/shop"
+    if parts[0] == "collections" and len(parts) >= 2:
+        slug = LEGACY_COLLECTIONS.get(parts[1], parts[1])
+        return f"/category/{slug}" if Category.objects.filter(slug=slug, is_active=True).exists() else "/shop"
+    if parts[0] == "blogs" and len(parts) >= 2:
+        if len(parts) == 3 and BlogPost.objects.filter(slug=parts[2], status=BlogPost.Status.PUBLISHED).exists():
+            return f"/blog/{parts[2]}"
+        return "/blog"
+    if parts[0] == "pages" and len(parts) == 2:
+        page = ServicePage.objects.filter(slug=parts[1], status=ServicePage.Status.PUBLISHED).first()
+        return page.path if page else None
+    return None
 
 
 def site_url(request):
@@ -78,7 +130,8 @@ def _breadcrumbs(base, trail):
 def _organization(base, store):
     data = {
         "@context": "https://schema.org", "@type": "Organization",
-        "name": store.store_name, "url": base + "/", "logo": base + DEFAULT_IMAGE,
+        "name": store.store_name, "alternateName": ALTERNATE_NAMES,
+        "url": base + "/", "logo": base + DEFAULT_IMAGE,
     }
     if store.contact_email:
         data["email"] = store.contact_email
@@ -87,6 +140,36 @@ def _organization(base, store):
     if store.store_address:
         data["address"] = re.sub(r"\s+", " ", store.store_address).strip()
     return data
+
+
+def _location_meta(base, store):
+    branches = StoreLocation.objects.filter(is_active=True, show_on_storefront=True).order_by("id")
+    schema = []
+    for branch in branches:
+        data = {
+            "@context": "https://schema.org", "@type": "Store", "name": f"{store.store_name} — {branch.name}",
+            "url": base + "/location", "image": base + DEFAULT_IMAGE,
+            "parentOrganization": {"@type": "Organization", "name": store.store_name, "url": base + "/"},
+            "address": {
+                "@type": "PostalAddress", "streetAddress": re.sub(r"\s+", " ", branch.address).strip(),
+                "addressLocality": branch.city, "addressRegion": branch.state,
+                "postalCode": branch.pincode, "addressCountry": "IN",
+            },
+        }
+        if branch.contact_phone or store.contact_phone:
+            data["telephone"] = branch.contact_phone or store.contact_phone
+        if branch.contact_email:
+            data["email"] = branch.contact_email
+        if branch.map_url:
+            data["hasMap"] = branch.map_url
+        schema.append(data)
+    cities = ", ".join(dict.fromkeys(b.city for b in branches if b.city))
+    return {
+        "title": "Store locations",
+        "description": f"Visit {store.store_name}" + (f" in {cities}" if cities else "")
+        + ": addresses, phone numbers and directions to our 3D printing stores.",
+        "schema": schema,
+    }
 
 
 def _product_meta(base, slug, store):
@@ -189,9 +272,12 @@ def page_meta(request, path):
         return {
             "title": f"{store.store_name} | 3D printers, filament and resin in India",
             "full_title": True,
+            "description": f"{store.store_name} (3devolution.in) — buy 3D printers, resin printers, filament, "
+                           "resin, 3D scanners, laser engravers and spare parts online, shipped across India.",
             "schema": [
                 _organization(base, store),
-                {"@context": "https://schema.org", "@type": "WebSite", "name": store.store_name, "url": base + "/",
+                {"@context": "https://schema.org", "@type": "WebSite", "name": store.store_name,
+                 "alternateName": ALTERNATE_NAMES, "url": base + "/",
                  "potentialAction": {"@type": "SearchAction", "target": base + "/shop?q={search_term_string}",
                                      "query-input": "required name=search_term_string"}},
             ],
@@ -206,6 +292,8 @@ def page_meta(request, path):
         return {"title": title, "description": description}
     if path == "/about":
         return _service_meta(base, ServicePage.Menu.ABOUT, None)
+    if path == "/location":
+        return _location_meta(base, store)
     parts = path.strip("/").split("/")
     if len(parts) != 2 or not parts[1]:
         return None
@@ -258,6 +346,10 @@ def render_head(request, path, meta):
     image = meta.get("image") or base + DEFAULT_IMAGE
     tags = [
         f"<title>{escape(title)}</title>",
+        # Search Console's HTML-tag proof of ownership. Harmless on every page,
+        # and it means verification does not depend on which page Google checks.
+        *([f'<meta name="google-site-verification" content="{escape(settings.GOOGLE_SITE_VERIFICATION)}">']
+          if settings.GOOGLE_SITE_VERIFICATION else []),
         f'<meta name="description" content="{escape(description)}">',
         f'<meta name="robots" content="{meta.get("robots", "index,follow,max-image-preview:large")}">',
     ]
@@ -291,6 +383,13 @@ def frontend_shell(request, *args, **kwargs):
     path = "/" + request.path.lstrip("/")
     if path != "/":
         path = path.rstrip("/")
+    query = request.META.get("QUERY_STRING", "")
+    target = legacy_redirect(path)
+    # A trailing slash is the same page under a second address; one is enough.
+    if target is None and path != request.path:
+        target = path
+    if target is not None:
+        return HttpResponsePermanentRedirect(target + (f"?{query}" if query else ""))
     head, status = render_head(request, path, page_meta(request, path))
     html = html.replace("</head>", f"    {head}\n  </head>", 1)
     return HttpResponse(html, status=status, content_type="text/html; charset=utf-8")
@@ -309,6 +408,8 @@ def robots_txt(request):
 def sitemap_xml(request):
     base = site_url(request)
     entries = [("/", None), ("/shop", None), ("/blog", None), ("/contact", None)]
+    if StoreLocation.objects.filter(is_active=True, show_on_storefront=True).exists():
+        entries.append(("/location", None))
     entries += [(f"/policies/{slug}", None) for slug in POLICIES]
     entries += [(f"/product/{slug}", updated) for slug, updated in
                 Product.objects.filter(status=Product.Status.ACTIVE, variants__is_active=True)
